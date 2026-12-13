@@ -1,293 +1,417 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { Session, User } from "@supabase/supabase-js";
+import { AuthPanel } from "../components/AuthPanel";
+import { ContactsPanel } from "../components/ContactsPanel";
+import { EvidencePanel } from "../components/EvidencePanel";
+import { GuardianAccessPanel } from "../components/GuardianAccessPanel";
+import { SosPanel } from "../components/SosPanel";
 import { getSupabaseBrowserClient } from "../lib/supabase";
+import { classifyLocationFreshness, isAuthSessionError } from "../lib/sos";
+import type {
+  Contact,
+  EmergencySession,
+  EvidenceFile,
+  GuardianAuditLog,
+  GuardianGrant,
+  GuardianInvitation,
+  GuardianSharedGrantData,
+  NotificationLog,
+  PendingIncomingInvitation,
+} from "../lib/types";
 
-type Contact = {
-  id: string;
-  slot: number;
-  contact_name: string;
-  phone_number: string;
-  relationship: string | null;
-  whatsapp_opt_in: boolean;
-  is_active: boolean;
-};
-
-type EmergencySession = {
-  id: string;
-  status: "active" | "resolved" | "cancelled";
-  started_at: string;
-  last_latitude: number | null;
-  last_longitude: number | null;
-  last_accuracy_m: number | null;
-};
+type DashboardTab = "sos" | "evidence" | "guardians";
 
 export default function GuardianPage() {
+  const [supabase] = useState(() => getSupabaseBrowserClient());
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+
+  const [tab, setTab] = useState<DashboardTab>("sos");
+  const [inviteToken, setInviteToken] = useState<string | null>(null);
+
   const [contacts, setContacts] = useState<Contact[]>([]);
-  const [events, setEvents] = useState<EmergencySession[]>([]);
-  const [email, setEmail] = useState("");
-  const [contactName, setContactName] = useState("");
-  const [phone, setPhone] = useState("");
-  const [relationship, setRelationship] = useState("");
-  const [whatsappOptIn, setWhatsappOptIn] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [sessions, setSessions] = useState<EmergencySession[]>([]);
+  const [notificationLogs, setNotificationLogs] = useState<NotificationLog[]>([]);
+  const [evidenceFiles, setEvidenceFiles] = useState<EvidenceFile[]>([]);
+  const [outgoingInvitations, setOutgoingInvitations] = useState<GuardianInvitation[]>([]);
+  const [outgoingGrants, setOutgoingGrants] = useState<GuardianGrant[]>([]);
+  const [incomingInvitations, setIncomingInvitations] = useState<PendingIncomingInvitation[]>([]);
+  const [sharedData, setSharedData] = useState<GuardianSharedGrantData[]>([]);
+  const [auditLogs, setAuditLogs] = useState<GuardianAuditLog[]>([]);
+
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const watchId = useRef<number | null>(null);
-  const activeSessionId = useRef<string | null>(null);
-  const supabase = getSupabaseBrowserClient();
 
-  const stopLocationWatch = useCallback(() => {
-    if (watchId.current !== null && typeof navigator !== "undefined" && navigator.geolocation) {
-      navigator.geolocation.clearWatch(watchId.current);
-      watchId.current = null;
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const token = new URLSearchParams(window.location.search).get("invite");
+    if (token) {
+      setInviteToken(token);
+      setTab("guardians");
     }
   }, []);
 
+  const clearSignedInState = useCallback(() => {
+    setContacts([]);
+    setSessions([]);
+    setNotificationLogs([]);
+    setEvidenceFiles([]);
+    setOutgoingInvitations([]);
+    setOutgoingGrants([]);
+    setIncomingInvitations([]);
+    setSharedData([]);
+    setAuditLogs([]);
+  }, []);
+
+  const handleAuthExpired = useCallback(() => {
+    setSession(null);
+    setUser(null);
+    clearSignedInState();
+    setError("Your sign-in session expired. Sign in again to continue.");
+  }, [clearSignedInState]);
+
   const loadData = useCallback(async () => {
-    const { data: auth } = await supabase.auth.getSession();
+    const { data: auth, error: sessionErr } = await supabase.auth.getSession();
+    if (sessionErr) {
+      setError(sessionErr.message);
+      setAuthChecked(true);
+      return;
+    }
+
     setSession(auth.session);
     setUser(auth.session?.user ?? null);
-    if (!auth.session) return;
+    setAuthChecked(true);
 
-    const [{ data: contactRows, error: contactError }, { data: eventRows, error: eventError }] =
-      await Promise.all([
-        supabase.from("trusted_contacts").select("*").eq("is_active", true).order("slot"),
-        supabase.from("emergency_sessions").select("id,status,started_at,last_latitude,last_longitude,last_accuracy_m").order("started_at", { ascending: false }).limit(8),
-      ]);
+    if (!auth.session?.user) {
+      clearSignedInState();
+      return;
+    }
 
-    if (contactError) setError(contactError.message);
-    else setContacts((contactRows ?? []) as Contact[]);
-    if (eventError) setError(eventError.message);
-    else setEvents((eventRows ?? []) as EmergencySession[]);
-    const active = (eventRows ?? []).find((row) => row.status === "active");
-    activeSessionId.current = active?.id ?? null;
-  }, [supabase]);
+    const uid = auth.session.user.id;
+
+    const [
+      contactsRes,
+      sessionsRes,
+      logsRes,
+      evidenceRes,
+      outInvRes,
+      outGrantsRes,
+      auditRes,
+      pendingInvRes,
+      sharedRes,
+    ] = await Promise.all([
+      supabase
+        .from("trusted_contacts")
+        .select("*")
+        .eq("owner_id", uid)
+        .order("slot", { ascending: true }),
+      supabase
+        .from("emergency_sessions")
+        .select(
+          "id,status,is_test_mode,location_status,recording_status,started_at,ended_at,last_location_at,last_latitude,last_longitude,last_accuracy_m,resolution_note",
+        )
+        .eq("owner_id", uid)
+        .order("started_at", { ascending: false })
+        .limit(10),
+      supabase
+        .from("notification_logs")
+        .select(
+          "id,session_id,contact_id,channel,status,is_test_mode,attempt_count,provider_message_id,provider_status,provider_error_code,error_message,sent_at,delivered_at,read_at,created_at",
+        )
+        .order("created_at", { ascending: false })
+        .limit(30),
+      supabase
+        .from("evidence_files")
+        .select(
+          "id,session_id,owner_id,media_type,storage_path,duration_seconds,sha256,mime_type,file_size_bytes,consent_confirmed_at,retention_days,retention_until,uploaded_at,created_at,deleted_at",
+        )
+        .eq("owner_id", uid)
+        .is("deleted_at", null)
+        .order("created_at", { ascending: false })
+        .limit(20),
+      supabase
+        .from("guardian_invitations")
+        .select(
+          "id,owner_id,invited_email,guardian_label,scope_view_sessions,scope_view_live_location,scope_view_location_history,scope_view_evidence,status,expires_at,accepted_by,accepted_at,revoked_at,created_at",
+        )
+        .eq("owner_id", uid)
+        .order("created_at", { ascending: false })
+        .limit(20),
+      supabase
+        .from("guardian_grants")
+        .select(
+          "id,owner_id,guardian_user_id,guardian_label,guardian_email,can_view_sessions,can_view_live_location,can_view_location_history,can_view_evidence,status,granted_at,revoked_at",
+        )
+        .eq("owner_id", uid)
+        .order("granted_at", { ascending: false }),
+      supabase
+        .from("guardian_audit_logs")
+        .select("id,owner_id,actor_user_id,grant_id,invitation_id,session_id,event_type,metadata,created_at")
+        .eq("owner_id", uid)
+        .order("created_at", { ascending: false })
+        .limit(25),
+      supabase.rpc("get_pending_guardian_invitations"),
+      supabase.rpc("get_guardian_shared_data"),
+    ]);
+
+    const firstAuthErr = [
+      contactsRes.error,
+      sessionsRes.error,
+      logsRes.error,
+      evidenceRes.error,
+      outInvRes.error,
+      outGrantsRes.error,
+      auditRes.error,
+      pendingInvRes.error,
+      sharedRes.error,
+    ].find((err) => isAuthSessionError(err));
+
+    if (firstAuthErr) {
+      handleAuthExpired();
+      return;
+    }
+
+    if (contactsRes.error) setError(contactsRes.error.message);
+    else setContacts((contactsRes.data ?? []) as Contact[]);
+
+    if (sessionsRes.error) setError(sessionsRes.error.message);
+    else setSessions((sessionsRes.data ?? []) as EmergencySession[]);
+
+    if (!logsRes.error) setNotificationLogs((logsRes.data ?? []) as NotificationLog[]);
+    if (!evidenceRes.error) setEvidenceFiles((evidenceRes.data ?? []) as EvidenceFile[]);
+    if (!outInvRes.error) setOutgoingInvitations((outInvRes.data ?? []) as GuardianInvitation[]);
+    if (!outGrantsRes.error) setOutgoingGrants((outGrantsRes.data ?? []) as GuardianGrant[]);
+    if (!auditRes.error) setAuditLogs((auditRes.data ?? []) as GuardianAuditLog[]);
+    if (!pendingInvRes.error) {
+      setIncomingInvitations((pendingInvRes.data ?? []) as PendingIncomingInvitation[]);
+    }
+    if (!sharedRes.error && sharedRes.data?.grants) {
+      setSharedData(sharedRes.data.grants as GuardianSharedGrantData[]);
+    }
+  }, [clearSignedInState, handleAuthExpired, supabase]);
 
   useEffect(() => {
     void loadData();
     const { data } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession);
       setUser(nextSession?.user ?? null);
+      setAuthChecked(true);
       if (!nextSession) {
-        setContacts([]);
-        setEvents([]);
+        clearSignedInState();
       } else {
         window.setTimeout(() => void loadData(), 0);
       }
     });
-    return () => {
-      data.subscription.unsubscribe();
-      stopLocationWatch();
-    };
-  }, [loadData, stopLocationWatch, supabase]);
+    return () => data.subscription.unsubscribe();
+  }, [clearSignedInState, loadData, supabase]);
 
-  async function signIn(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy(true); setError(""); setMessage("");
-    const { error: authError } = await supabase.auth.signInWithOtp({
-      email: email.trim(),
-      options: { emailRedirectTo: window.location.origin },
-    });
-    if (authError) setError(authError.message);
-    else setMessage("Check your email for the secure sign-in link.");
-    setBusy(false);
-  }
-
-  async function addContact(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!user) return;
-    setBusy(true); setError(""); setMessage("");
-    const used = new Set(contacts.map((item) => item.slot));
-    const slot = [1, 2, 3, 4].find((candidate) => !used.has(candidate));
-    if (!slot) {
-      setError("You already have four active trusted contacts. Remove one before adding another.");
-      setBusy(false); return;
-    }
-    const { error: insertError } = await supabase.from("trusted_contacts").insert({
-      owner_id: user.id,
-      slot,
-      contact_name: contactName.trim(),
-      phone_number: phone.trim(),
-      relationship: relationship.trim() || null,
-      whatsapp_opt_in: whatsappOptIn,
-      is_active: true,
-    });
-    if (insertError) setError(insertError.message);
-    else {
-      setContactName(""); setPhone(""); setRelationship(""); setWhatsappOptIn(false);
-      setMessage("Trusted contact added.");
-      await loadData();
-    }
-    setBusy(false);
-  }
-
-  async function removeContact(id: string) {
-    setBusy(true); setError(""); setMessage("");
-    const { error: updateError } = await supabase.from("trusted_contacts").update({ is_active: false }).eq("id", id);
-    if (updateError) setError(updateError.message);
-    else { setMessage("Contact deactivated."); await loadData(); }
-    setBusy(false);
-  }
-
-  async function sendEmergencyNotification(id: string) {
-    const { data, error: invokeError } = await supabase.functions.invoke("notify-whatsapp", { body: { sessionId: id } });
-    if (invokeError) {
-      setError("SOS session is active, but WhatsApp dispatch could not be confirmed: " + invokeError.message);
-      return;
-    }
-    setMessage(
-      "WhatsApp provider accepted " + (data?.acceptedByProvider ?? 0) +
-      " of " + (data?.requested ?? 0) +
-      " notification requests. Provider acceptance is not proof of delivery."
-    );
-  }
-
-  async function activateSOS() {
-    if (!user || busy || activeSessionId.current) return;
-    if (!navigator.geolocation) { setError("Location is unavailable in this browser."); return; }
-    setBusy(true); setError(""); setMessage("");
-    navigator.geolocation.getCurrentPosition(async (position) => {
-      const { data: created, error: createError } = await supabase.from("emergency_sessions").insert({
-        owner_id: user.id,
-        status: "active",
-        last_latitude: position.coords.latitude,
-        last_longitude: position.coords.longitude,
-        last_accuracy_m: position.coords.accuracy,
-      }).select("id").single();
-
-      if (createError || !created) {
-        setError(createError?.message ?? "Could not create emergency session.");
-        setBusy(false); return;
-      }
-
-      activeSessionId.current = created.id;
-      await supabase.from("location_points").insert({
-        session_id: created.id,
-        latitude: position.coords.latitude,
-        longitude: position.coords.longitude,
-        accuracy_m: position.coords.accuracy,
-      });
-      setMessage("SOS session created and initial location saved. Requesting WhatsApp alerts.");
-      setBusy(false);
-      await sendEmergencyNotification(created.id);
-      await loadData();
-
-      watchId.current = navigator.geolocation.watchPosition(async (next) => {
-        const sid = activeSessionId.current;
-        if (!sid) return;
-        const point = {
-          session_id: sid,
-          latitude: next.coords.latitude,
-          longitude: next.coords.longitude,
-          accuracy_m: next.coords.accuracy,
-        };
-        const [{ error: pointError }, { error: updateError }] = await Promise.all([
-          supabase.from("location_points").insert(point),
-          supabase.from("emergency_sessions").update({
-            last_latitude: next.coords.latitude,
-            last_longitude: next.coords.longitude,
-            last_accuracy_m: next.coords.accuracy,
-          }).eq("id", sid).eq("status", "active"),
-        ]);
-        if (pointError || updateError) setError("Location update failed. Check network and permissions.");
-      }, (geoError) => setError("Live location updates stopped: " + geoError.message), {
-        enableHighAccuracy: true, maximumAge: 5000, timeout: 20000,
-      });
-    }, (geoError) => {
-      setError("Could not obtain GPS location: " + geoError.message);
-      setBusy(false);
-    }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
-  }
-
-  async function endSOS(id: string) {
-    if (!window.confirm("End this emergency session?")) return;
-    setBusy(true); setError(""); setMessage("");
-    stopLocationWatch();
-    const { error: updateError } = await supabase.from("emergency_sessions").update({
-      status: "resolved", ended_at: new Date().toISOString(),
-    }).eq("id", id).eq("status", "active");
-    if (updateError) setError(updateError.message);
-    else {
-      activeSessionId.current = null;
-      setMessage("Emergency session marked resolved. Verify separately that contacts have received the update.");
-      await loadData();
-    }
-    setBusy(false);
-  }
-
-  if (!session) {
+  if (!authChecked) {
     return (
-      <main className="shell" style={{ maxWidth: 520, paddingTop: 70 }}>
-        <div className="eyebrow">Personal safety network</div>
-        <h1 style={{ fontSize: 38, marginBottom: 8 }}>SAFEGUARD</h1>
-        <p className="muted">Sign in to manage trusted contacts and emergency sessions.</p>
-        <form className="panel stack" onSubmit={signIn}>
-          <label><span className="label">Email address</span><input className="field" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" /></label>
-          <button className="button full" disabled={busy}>{busy ? "Sending…" : "Send secure sign-in link"}</button>
-          {message && <p className="success">{message}</p>}
-          {error && <p className="error">{error}</p>}
-        </form>
-        <p className="muted" style={{ fontSize: 12, marginTop: 18 }}>For immediate danger in India, call 112. This software is not an emergency-response service.</p>
+      <main className="shell" style={{ maxWidth: 540, paddingTop: 70 }}>
+        <div className="panel muted">Checking authentication session...</div>
       </main>
     );
   }
 
-  const active = events.find((item) => item.status === "active");
+  if (!session || !user) {
+    return <AuthPanel supabase={supabase} pendingInviteToken={inviteToken} />;
+  }
+
+  const activeSession = sessions.find((s) => s.status === "active") ?? null;
 
   return (
     <main className="shell">
       <header className="topbar">
-        <div><div className="brand">SAFEGUARD</div><div className="muted" style={{ fontSize: 12, marginTop: 5 }}>GUARDIAN CONSOLE</div></div>
-        <div className="row"><span className="pill"><span className="dot" /> Signed in</span><button className="button secondary" onClick={() => void supabase.auth.signOut()}>Sign out</button></div>
+        <div>
+          <div className="brand">SAFEGUARD</div>
+          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+            GUARDIAN CONSOLE · {user.email ?? "Signed in"}
+          </div>
+        </div>
+        <div className="row">
+          <span className="pill green">
+            <span className="dot" />
+            Authenticated
+          </span>
+          <button
+            type="button"
+            className="button secondary sm"
+            onClick={() => void supabase.auth.signOut()}
+          >
+            Sign out
+          </button>
+        </div>
       </header>
 
-      <section className="stack" style={{ marginBottom: 22 }}>
+      <section className="stack-sm" style={{ marginBottom: 20 }}>
         <div className="eyebrow">Personal safety network</div>
-        <h1 style={{ fontSize: "clamp(30px,5vw,48px)", lineHeight: 1.05, margin: 0 }}>Your safety, connected.</h1>
-        <p className="muted" style={{ margin: 0 }}>Manage trusted contacts and start a location-sharing emergency session.</p>
+        <h1 style={{ fontSize: "clamp(28px, 5vw, 44px)", lineHeight: 1.08, margin: 0 }}>
+          Your safety, connected.
+        </h1>
+        <p className="muted" style={{ margin: 0 }}>
+          Manage trusted contacts, run safe SOS tests, record visible consent-based evidence, and control guardian access.
+        </p>
       </section>
 
-      {message && <p className="success">{message}</p>}
-      {error && <p className="error">{error}</p>}
+      {message && (
+        <div className="ok-box" role="status" style={{ marginBottom: 14 }}>
+          {message}
+        </div>
+      )}
+      {error && (
+        <div className="danger-box" role="alert" style={{ marginBottom: 14 }}>
+          {error}
+        </div>
+      )}
+
       <div className="notice" style={{ marginBottom: 18 }}>
-        This web version can share GPS only while the page/browser remains active and location permission is available. It cannot guarantee background tracking or background camera/microphone recording on iPhone. Use the native iOS client for the next milestone.
+        Web dashboard limitation: browser GPS and MediaRecorder run only while this browser tab remains active and unlocked. Continuous background tracking belongs to the native iOS milestone.
       </div>
 
-      <div className="grid">
-        <section className="panel stack" style={{ alignItems: "center", textAlign: "center" }}>
-          <div className="eyebrow">Emergency control</div>
-          {active ? <><span className="pill" style={{ color: "#fca5a5" }}>● ACTIVE EMERGENCY</span><p className="muted">Location sharing session is active.</p><button className="button danger full" onClick={() => void endSOS(active.id)} disabled={busy}>End emergency session</button></> :
-            <><button className="sos" onClick={() => void activateSOS()} disabled={busy}>{busy ? "…" : "SOS"}</button><strong>Press to activate emergency</strong><p className="muted" style={{ fontSize: 13, maxWidth: 310 }}>Creates an emergency session, captures GPS and requests WhatsApp notifications for opted-in contacts.</p></>}
-          <a href="tel:112" className="button secondary full" style={{ textDecoration: "none", textAlign: "center" }}>Call India's emergency number 112</a>
-        </section>
+      <nav className="tabs" aria-label="Dashboard sections">
+        <button
+          type="button"
+          className={`tab ${tab === "sos" ? "active" : ""}`}
+          onClick={() => setTab("sos")}
+        >
+          SOS &amp; Contacts
+          {activeSession ? (activeSession.is_test_mode ? " (Test Active)" : " (LIVE)") : ""}
+        </button>
+        <button
+          type="button"
+          className={`tab ${tab === "evidence" ? "active" : ""}`}
+          onClick={() => setTab("evidence")}
+        >
+          Evidence ({evidenceFiles.length})
+        </button>
+        <button
+          type="button"
+          className={`tab ${tab === "guardians" ? "active" : ""}`}
+          onClick={() => setTab("guardians")}
+        >
+          Guardian Access
+          {incomingInvitations.length > 0 ? ` (${incomingInvitations.length} invite)` : ""}
+        </button>
+      </nav>
 
-        <section className="panel stack">
-          <div className="row between"><div><div className="eyebrow">Trusted network</div><h2 style={{ margin: "6px 0 0" }}>Contacts</h2></div><span className="pill">{contacts.length}/4 active</span></div>
-          {contacts.length === 0 && <p className="muted">Add up to four trusted contacts. Get their permission before sending WhatsApp alerts.</p>}
-          {contacts.map((contact) => <div className="contact" key={contact.id}><div><strong>{contact.contact_name}</strong><div className="muted" style={{ fontSize: 12 }}>{contact.phone_number} · Slot {contact.slot}</div><div className="muted" style={{ fontSize: 11 }}>{contact.whatsapp_opt_in ? "WhatsApp opt-in recorded" : "WhatsApp alerts disabled"}</div></div><button className="button secondary" disabled={busy} onClick={() => void removeContact(contact.id)}>Remove</button></div>)}
-          {contacts.length < 4 && <form className="stack" onSubmit={addContact} style={{ marginTop: 8 }}>
-            <label><span className="label">Contact name</span><input className="field" required value={contactName} onChange={(e) => setContactName(e.target.value)} placeholder="Trusted person" /></label>
-            <label><span className="label">WhatsApp number (include country code)</span><input className="field" required value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+91XXXXXXXXXX" /></label>
-            <label><span className="label">Relationship (optional)</span><input className="field" value={relationship} onChange={(e) => setRelationship(e.target.value)} placeholder="Family / friend" /></label>
-            <label className="row" style={{ alignItems: "flex-start", fontSize: 12, color: "#c4c8d0" }}><input type="checkbox" checked={whatsappOptIn} onChange={(e) => setWhatsappOptIn(e.target.checked)} /> This contact has agreed to receive WhatsApp emergency alerts at this number.</label>
-            <button className="button full" disabled={busy}>{busy ? "Saving…" : "Add trusted contact"}</button>
-          </form>}
-        </section>
-      </div>
+      {tab === "sos" && (
+        <>
+          <div className="grid">
+            <SosPanel
+              supabase={supabase}
+              userId={user.id}
+              activeSession={activeSession}
+              contacts={contacts}
+              notificationLogs={notificationLogs}
+              onRefresh={loadData}
+              onAuthExpired={handleAuthExpired}
+              onStatusMessage={setMessage}
+              onErrorMessage={setError}
+            />
+            <ContactsPanel
+              supabase={supabase}
+              userId={user.id}
+              contacts={contacts}
+              onRefresh={loadData}
+              onAuthExpired={handleAuthExpired}
+              onStatusMessage={setMessage}
+              onErrorMessage={setError}
+            />
+          </div>
 
-      <section className="panel stack" style={{ marginTop: 18 }}>
-        <div className="row between"><div><div className="eyebrow">Activity</div><h2 style={{ margin: "6px 0 0" }}>Recent emergency sessions</h2></div><button className="button secondary" onClick={() => void loadData()}>Refresh</button></div>
-        {events.length === 0 && <p className="muted">No emergency sessions recorded.</p>}
-        {events.map((item) => <div className="contact" key={item.id}><div><strong>{item.status.toUpperCase()}</strong><div className="muted" style={{ fontSize: 12 }}>{new Date(item.started_at).toLocaleString()}</div>{item.last_latitude !== null && item.last_longitude !== null && <a target="_blank" rel="noreferrer" className="muted" href={"https://maps.google.com/?q=" + item.last_latitude + "," + item.last_longitude}>Open last location ↗</a>}</div><span className="pill">{item.id.slice(0, 8)}</span></div>)}
-      </section>
+          <section className="panel stack" style={{ marginTop: 18 }}>
+            <div className="row between">
+              <div>
+                <div className="eyebrow">Activity</div>
+                <h2 style={{ margin: "6px 0 0" }}>Recent emergency sessions</h2>
+              </div>
+              <button type="button" className="button secondary sm" onClick={() => void loadData()}>
+                Refresh
+              </button>
+            </div>
+            {sessions.length === 0 ? (
+              <p className="muted" style={{ margin: 0 }}>
+                No emergency sessions recorded yet.
+              </p>
+            ) : (
+              sessions.map((item) => {
+                const freshness = classifyLocationFreshness(item.last_location_at);
+                return (
+                  <div className="contact" key={item.id}>
+                    <div>
+                      <div className="row">
+                        <strong>{item.status.toUpperCase()}</strong>
+                        {item.is_test_mode && <span className="pill amber">TEST MODE</span>}
+                        <span className="pill" style={{ padding: "2px 8px", fontSize: 11 }}>
+                          {item.location_status.replace("_", " ")}
+                        </span>
+                      </div>
+                      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                        Started {new Date(item.started_at).toLocaleString()}
+                        {item.ended_at ? ` · Ended ${new Date(item.ended_at).toLocaleString()}` : ""}
+                      </div>
+                      {item.resolution_note && (
+                        <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                          Note: {item.resolution_note}
+                        </div>
+                      )}
+                      {item.last_latitude !== null && item.last_longitude !== null && (
+                        <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                          {freshness.label} ·{" "}
+                          <a
+                            target="_blank"
+                            rel="noreferrer"
+                            href={`https://maps.google.com/?q=${item.last_latitude},${item.last_longitude}`}
+                          >
+                            Open last location ↗
+                          </a>
+                        </div>
+                      )}
+                    </div>
+                    <span className="pill mono">{item.id.slice(0, 8)}</span>
+                  </div>
+                );
+              })
+            )}
+          </section>
+        </>
+      )}
 
-      <footer className="muted" style={{ fontSize: 12, marginTop: 24, lineHeight: 1.6 }}>
-        SAFEGUARD is an additional safety tool, not a substitute for emergency services. Verify notification delivery with each contact. Location and recordings are sensitive personal data; configure retention and access permissions before production use.
+      {tab === "evidence" && (
+        <EvidencePanel
+          supabase={supabase}
+          userId={user.id}
+          activeSession={activeSession}
+          evidenceFiles={evidenceFiles}
+          onRefresh={loadData}
+          onAuthExpired={handleAuthExpired}
+          onStatusMessage={setMessage}
+          onErrorMessage={setError}
+        />
+      )}
+
+      {tab === "guardians" && (
+        <GuardianAccessPanel
+          supabase={supabase}
+          userId={user.id}
+          initialInviteToken={inviteToken}
+          outgoingInvitations={outgoingInvitations}
+          outgoingGrants={outgoingGrants}
+          incomingInvitations={incomingInvitations}
+          sharedData={sharedData}
+          auditLogs={auditLogs}
+          onRefresh={loadData}
+          onAuthExpired={handleAuthExpired}
+          onStatusMessage={setMessage}
+          onErrorMessage={setError}
+        />
+      )}
+
+      <footer className="muted" style={{ fontSize: 12, marginTop: 26, lineHeight: 1.6 }}>
+        SAFEGUARD is a personal-safety aid, not a replacement for emergency services (dial 112 in India). Verify notification delivery independently, configure retention policies, and complete physical iPhone testing before relying on this system.
       </footer>
     </main>
   );

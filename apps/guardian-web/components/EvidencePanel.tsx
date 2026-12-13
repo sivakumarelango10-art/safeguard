@@ -1,0 +1,495 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  buildEvidenceStoragePath,
+  computeBlobSha256Hex,
+  formatDurationSeconds,
+  formatFileSize,
+  pickSupportedRecorderMimeType,
+  type EvidenceRetentionDays,
+} from "../lib/evidence";
+import { isAuthSessionError } from "../lib/sos";
+import type { EmergencySession, EvidenceFile } from "../lib/types";
+
+interface EvidencePanelProps {
+  supabase: SupabaseClient;
+  userId: string;
+  activeSession: EmergencySession | null;
+  evidenceFiles: EvidenceFile[];
+  onRefresh: () => Promise<void>;
+  onAuthExpired: () => void;
+  onStatusMessage: (msg: string) => void;
+  onErrorMessage: (err: string) => void;
+}
+
+export function EvidencePanel({
+  supabase,
+  userId,
+  activeSession,
+  evidenceFiles,
+  onRefresh,
+  onAuthExpired,
+  onStatusMessage,
+  onErrorMessage,
+}: EvidencePanelProps) {
+  const [mediaType, setMediaType] = useState<"audio" | "video">("audio");
+  const [retentionDays, setRetentionDays] = useState<EvidenceRetentionDays>(30);
+  const [consentChecked, setConsentChecked] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [uploading, setUploading] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [pendingRetry, setPendingRetry] = useState<{
+    blob: Blob;
+    mediaType: "audio" | "video";
+    durationSeconds: number;
+    sessionId: string;
+    mimeType: string;
+    retentionDays: EvidenceRetentionDays;
+  } | null>(null);
+
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<number | null>(null);
+  const startMsRef = useRef<number>(0);
+
+  const browserSupportsCapture =
+    typeof window !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof MediaRecorder !== "undefined";
+
+  function stopTracksAndTimer() {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
+      stopTracksAndTimer();
+    };
+  }, []);
+
+  async function uploadRecordedBlob(params: {
+    blob: Blob;
+    mediaType: "audio" | "video";
+    durationSeconds: number;
+    sessionId: string;
+    mimeType: string;
+    retentionDays: EvidenceRetentionDays;
+  }) {
+    setUploading(true);
+    onErrorMessage("");
+    onStatusMessage("");
+
+    try {
+      await supabase
+        .from("emergency_sessions")
+        .update({ recording_status: "uploading" })
+        .eq("id", params.sessionId)
+        .eq("owner_id", userId);
+
+      const sha256 = await computeBlobSha256Hex(params.blob);
+      const storagePath = buildEvidenceStoragePath(userId, params.sessionId, params.mimeType);
+
+      const { error: uploadError } = await supabase.storage
+        .from("emergency-evidence")
+        .upload(storagePath, params.blob, {
+          contentType: params.mimeType || (params.mediaType === "video" ? "video/webm" : "audio/webm"),
+          upsert: false,
+        });
+
+      if (uploadError) {
+        if (isAuthSessionError(uploadError)) {
+          onAuthExpired();
+        } else {
+          setPendingRetry(params);
+          await supabase
+            .from("emergency_sessions")
+            .update({ recording_status: "failed" })
+            .eq("id", params.sessionId)
+            .eq("owner_id", userId);
+          onErrorMessage(`Evidence upload failed (${uploadError.message}). You can retry upload below.`);
+        }
+        return;
+      }
+
+      const { error: metaError } = await supabase.from("evidence_files").insert({
+        session_id: params.sessionId,
+        owner_id: userId,
+        media_type: params.mediaType,
+        storage_path: storagePath,
+        duration_seconds: params.durationSeconds,
+        sha256,
+        mime_type: params.mimeType || null,
+        file_size_bytes: params.blob.size,
+        consent_confirmed_at: new Date().toISOString(),
+        retention_days: params.retentionDays,
+      });
+
+      if (metaError) {
+        await supabase.storage.from("emergency-evidence").remove([storagePath]);
+        setPendingRetry(params);
+        onErrorMessage(`Metadata save failed (${metaError.message}); rolled back storage object. You can retry upload.`);
+        return;
+      }
+
+      await supabase
+        .from("emergency_sessions")
+        .update({ recording_status: "uploaded" })
+        .eq("id", params.sessionId)
+        .eq("owner_id", userId);
+
+      setPendingRetry(null);
+      onStatusMessage(
+        `Evidence uploaded securely to private storage (SHA-256: ${sha256.slice(0, 12)}..., retention ${params.retentionDays}d).`,
+      );
+      await onRefresh();
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function startRecording() {
+    if (!activeSession || !browserSupportsCapture || recording || uploading) return;
+    if (!consentChecked) {
+      onErrorMessage("Confirm the visible recording & lawful-consent acknowledgment before recording.");
+      return;
+    }
+
+    onErrorMessage("");
+    onStatusMessage("");
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: mediaType === "video",
+      });
+      streamRef.current = stream;
+
+      const selectedMime = pickSupportedRecorderMimeType(mediaType) ?? "";
+      const recorder = selectedMime
+        ? new MediaRecorder(stream, { mimeType: selectedMime })
+        : new MediaRecorder(stream);
+
+      chunksRef.current = [];
+      startMsRef.current = Date.now();
+      setElapsedSeconds(0);
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          chunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const durationSeconds = Math.max(1, Math.round((Date.now() - startMsRef.current) / 1000));
+        const finalMime = recorder.mimeType || selectedMime || (mediaType === "video" ? "video/webm" : "audio/webm");
+        const blob = new Blob(chunksRef.current, { type: finalMime });
+        stopTracksAndTimer();
+        setRecording(false);
+        recorderRef.current = null;
+
+        if (blob.size === 0) {
+          onErrorMessage("Recording captured 0 bytes and was discarded.");
+          return;
+        }
+        void uploadRecordedBlob({
+          blob,
+          mediaType,
+          durationSeconds,
+          sessionId: activeSession.id,
+          mimeType: finalMime,
+          retentionDays,
+        });
+      };
+
+      await supabase
+        .from("emergency_sessions")
+        .update({ recording_status: "recording" })
+        .eq("id", activeSession.id)
+        .eq("owner_id", userId)
+        .eq("status", "active");
+
+      recorder.start(1000);
+      recorderRef.current = recorder;
+      setRecording(true);
+      timerRef.current = window.setInterval(() => {
+        setElapsedSeconds(Math.floor((Date.now() - startMsRef.current) / 1000));
+      }, 1000);
+    } catch (err) {
+      stopTracksAndTimer();
+      setRecording(false);
+      const message = err instanceof Error ? err.message : "Microphone/camera permission denied or unavailable.";
+      onErrorMessage(`Could not start visible recording: ${message}`);
+    }
+  }
+
+  function stopRecording() {
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+  }
+
+  async function openSignedEvidence(file: EvidenceFile) {
+    setBusyId(file.id);
+    onErrorMessage("");
+    const { data, error } = await supabase.storage
+      .from("emergency-evidence")
+      .createSignedUrl(file.storage_path, 60);
+
+    if (error || !data?.signedUrl) {
+      if (isAuthSessionError(error)) onAuthExpired();
+      else onErrorMessage(error?.message ?? "Could not generate signed URL.");
+    } else {
+      window.open(data.signedUrl, "_blank", "noopener,noreferrer");
+    }
+    setBusyId(null);
+  }
+
+  async function updateRetention(file: EvidenceFile, nextDays: EvidenceRetentionDays) {
+    setBusyId(file.id);
+    onErrorMessage("");
+    const { error } = await supabase
+      .from("evidence_files")
+      .update({ retention_days: nextDays })
+      .eq("id", file.id)
+      .eq("owner_id", userId);
+
+    if (error) {
+      if (isAuthSessionError(error)) onAuthExpired();
+      else onErrorMessage(error.message);
+    } else {
+      onStatusMessage(`Evidence retention updated to ${nextDays} days.`);
+      await onRefresh();
+    }
+    setBusyId(null);
+  }
+
+  async function deleteEvidence(file: EvidenceFile) {
+    if (!window.confirm("Permanently delete this evidence recording and its storage object?")) {
+      return;
+    }
+    setBusyId(file.id);
+    onErrorMessage("");
+    onStatusMessage("");
+
+    const { error: storageError } = await supabase.storage
+      .from("emergency-evidence")
+      .remove([file.storage_path]);
+
+    if (storageError) {
+      onErrorMessage(`Could not remove storage file: ${storageError.message}`);
+      setBusyId(null);
+      return;
+    }
+
+    const { error: rowError } = await supabase
+      .from("evidence_files")
+      .delete()
+      .eq("id", file.id)
+      .eq("owner_id", userId);
+
+    if (rowError) {
+      onErrorMessage(`Storage file removed, but metadata delete failed: ${rowError.message}`);
+    } else {
+      onStatusMessage("Evidence file permanently deleted.");
+      await onRefresh();
+    }
+    setBusyId(null);
+  }
+
+  return (
+    <section className="panel stack" aria-labelledby="evidence-heading">
+      <div className="row between">
+        <div>
+          <div className="eyebrow">Consent-based capture</div>
+          <h2 id="evidence-heading" style={{ margin: "6px 0 0" }}>
+            Audio &amp; video evidence
+          </h2>
+        </div>
+        {recording && (
+          <span className="pill red" role="status">
+            <span className="dot red" />
+            RECORDING LIVE · {formatDurationSeconds(elapsedSeconds)}
+          </span>
+        )}
+      </div>
+
+      <div className="notice">
+        Visible, user-initiated recording only. No silent or covert background capture. Recording stops if you close or suspend this browser tab; continuous mobile capture requires the native iOS app.
+      </div>
+
+      {!activeSession ? (
+        <div className="subpanel muted" style={{ fontSize: 13 }}>
+          Start an active SOS or Safe Test session first to record new evidence. You can still view, adjust retention, or permanently delete existing files below.
+        </div>
+      ) : !browserSupportsCapture ? (
+        <div className="subpanel error">
+          This browser does not expose MediaRecorder / getUserMedia APIs. Use a supported browser or native device client.
+        </div>
+      ) : (
+        <div className="subpanel stack">
+          <div className="row">
+            <div>
+              <label className="label" htmlFor="evidence-mode">Capture type</label>
+              <select
+                id="evidence-mode"
+                className="field"
+                disabled={recording || uploading}
+                value={mediaType}
+                onChange={(e) => setMediaType(e.target.value as "audio" | "video")}
+              >
+                <option value="audio">Audio only (microphone)</option>
+                <option value="video">Video + Audio (camera &amp; mic)</option>
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor="evidence-retention">Retention window</label>
+              <select
+                id="evidence-retention"
+                className="field"
+                disabled={recording || uploading}
+                value={retentionDays}
+                onChange={(e) => setRetentionDays(Number(e.target.value) as EvidenceRetentionDays)}
+              >
+                <option value={7}>7 days</option>
+                <option value={30}>30 days</option>
+                <option value={90}>90 days</option>
+              </select>
+            </div>
+          </div>
+
+          <label className="row" style={{ alignItems: "flex-start", fontSize: 12, color: "#c4c8d0" }}>
+            <input
+              type="checkbox"
+              disabled={recording || uploading}
+              checked={consentChecked}
+              onChange={(e) => setConsentChecked(e.target.checked)}
+            />
+            <span>
+              I understand browser OS permissions will be prompted visibly, and I will comply with applicable laws and informed-consent requirements before recording any person.
+            </span>
+          </label>
+
+          <div className="row">
+            {!recording ? (
+              <button
+                type="button"
+                className="button danger sm"
+                disabled={uploading || !consentChecked}
+                onClick={() => void startRecording()}
+              >
+                {uploading ? "Hashing & uploading..." : `Start visible ${mediaType} recording`}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="button sm"
+                onClick={stopRecording}
+              >
+                Stop &amp; upload encrypted SHA-256 evidence
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {pendingRetry && (
+        <div className="danger-box row between">
+          <span>A local recording has not finished uploading ({formatFileSize(pendingRetry.blob.size)}).</span>
+          <div className="row">
+            <button
+              type="button"
+              className="button sm"
+              disabled={uploading}
+              onClick={() => void uploadRecordedBlob(pendingRetry)}
+            >
+              Retry upload
+            </button>
+            <button
+              type="button"
+              className="button secondary sm"
+              disabled={uploading}
+              onClick={() => setPendingRetry(null)}
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="stack-sm">
+        <strong style={{ fontSize: 13 }}>Stored private evidence ({evidenceFiles.length})</strong>
+        {evidenceFiles.length === 0 ? (
+          <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+            No evidence recordings stored.
+          </p>
+        ) : (
+          evidenceFiles.map((file) => (
+            <div className="contact" key={file.id}>
+              <div style={{ minWidth: 0, flex: "1 1 220px" }}>
+                <div className="row">
+                  <strong>{file.media_type.toUpperCase()}</strong>
+                  <span className="pill" style={{ padding: "2px 8px", fontSize: 11 }}>
+                    {formatDurationSeconds(file.duration_seconds)} · {formatFileSize(file.file_size_bytes)}
+                  </span>
+                </div>
+                <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>
+                  Recorded {new Date(file.created_at).toLocaleString()} · Expires {new Date(file.retention_until).toLocaleDateString()}
+                </div>
+                {file.sha256 && (
+                  <div className="mono muted" style={{ fontSize: 11, marginTop: 2 }}>
+                    SHA-256: {file.sha256.slice(0, 24)}...
+                  </div>
+                )}
+              </div>
+              <div className="row">
+                <select
+                  aria-label="Retention days"
+                  className="field"
+                  style={{ width: "auto", padding: "6px 8px", fontSize: 12 }}
+                  disabled={busyId === file.id}
+                  value={file.retention_days}
+                  onChange={(e) => void updateRetention(file, Number(e.target.value) as EvidenceRetentionDays)}
+                >
+                  <option value={7}>7d</option>
+                  <option value={30}>30d</option>
+                  <option value={90}>90d</option>
+                </select>
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  disabled={busyId === file.id}
+                  onClick={() => void openSignedEvidence(file)}
+                >
+                  View (60s URL)
+                </button>
+                <button
+                  type="button"
+                  className="button danger sm"
+                  disabled={busyId === file.id}
+                  onClick={() => void deleteEvidence(file)}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </section>
+  );
+}
