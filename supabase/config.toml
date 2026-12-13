@@ -1,0 +1,7 @@
+project_id = "safeguard"
+
+[functions.notify-whatsapp]
+verify_jwt = true
+
+[functions.whatsapp-webhook]
+verify_jwt = false

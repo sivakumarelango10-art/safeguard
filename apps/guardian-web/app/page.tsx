@@ -1,0 +1,438 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import type { Session, SupabaseClient, User } from "@supabase/supabase-js";
+import { AuthPanel } from "../components/AuthPanel";
+import { ContactsPanel } from "../components/ContactsPanel";
+import { EvidencePanel } from "../components/EvidencePanel";
+import { GuardianAccessPanel } from "../components/GuardianAccessPanel";
+import { SosPanel } from "../components/SosPanel";
+import { getSupabaseBrowserClient } from "../lib/supabase";
+import { classifyLocationFreshness, isAuthSessionError } from "../lib/sos";
+import type {
+  Contact,
+  EmergencySession,
+  EvidenceFile,
+  GuardianAuditLog,
+  GuardianGrant,
+  GuardianInvitation,
+  GuardianSharedGrantData,
+  NotificationLog,
+  PendingIncomingInvitation,
+} from "../lib/types";
+
+type DashboardTab = "sos" | "evidence" | "guardians";
+
+export default function GuardianPage() {
+  const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
+  const [configError, setConfigError] = useState("");
+  const [user, setUser] = useState<User | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+
+  const [tab, setTab] = useState<DashboardTab>("sos");
+  const [inviteToken, setInviteToken] = useState<string | null>(null);
+
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [sessions, setSessions] = useState<EmergencySession[]>([]);
+  const [notificationLogs, setNotificationLogs] = useState<NotificationLog[]>([]);
+  const [evidenceFiles, setEvidenceFiles] = useState<EvidenceFile[]>([]);
+  const [outgoingInvitations, setOutgoingInvitations] = useState<GuardianInvitation[]>([]);
+  const [outgoingGrants, setOutgoingGrants] = useState<GuardianGrant[]>([]);
+  const [incomingInvitations, setIncomingInvitations] = useState<PendingIncomingInvitation[]>([]);
+  const [sharedData, setSharedData] = useState<GuardianSharedGrantData[]>([]);
+  const [auditLogs, setAuditLogs] = useState<GuardianAuditLog[]>([]);
+
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const token = new URLSearchParams(window.location.search).get("invite");
+    if (token) {
+      setInviteToken(token);
+      setTab("guardians");
+    }
+  }, []);
+
+  const clearSignedInState = useCallback(() => {
+    setContacts([]);
+    setSessions([]);
+    setNotificationLogs([]);
+    setEvidenceFiles([]);
+    setOutgoingInvitations([]);
+    setOutgoingGrants([]);
+    setIncomingInvitations([]);
+    setSharedData([]);
+    setAuditLogs([]);
+  }, []);
+
+  const handleAuthExpired = useCallback(() => {
+    setSession(null);
+    setUser(null);
+    clearSignedInState();
+    setError("Your sign-in session expired. Sign in again to continue.");
+  }, [clearSignedInState]);
+
+  useEffect(() => {
+    try {
+      setSupabase(getSupabaseBrowserClient());
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : "Supabase client configuration is missing.");
+      setAuthChecked(true);
+    }
+  }, []);
+
+  const loadData = useCallback(async () => {
+    if (!supabase) return;
+    const { data: auth, error: sessionErr } = await supabase.auth.getSession();
+    if (sessionErr) {
+      setError(sessionErr.message);
+      setAuthChecked(true);
+      return;
+    }
+
+    setSession(auth.session);
+    setUser(auth.session?.user ?? null);
+    setAuthChecked(true);
+
+    if (!auth.session?.user) {
+      clearSignedInState();
+      return;
+    }
+
+    const uid = auth.session.user.id;
+
+    const [
+      contactsRes,
+      sessionsRes,
+      logsRes,
+      evidenceRes,
+      outInvRes,
+      outGrantsRes,
+      auditRes,
+      pendingInvRes,
+      sharedRes,
+    ] = await Promise.all([
+      supabase
+        .from("trusted_contacts")
+        .select("*")
+        .eq("owner_id", uid)
+        .order("slot", { ascending: true }),
+      supabase
+        .from("emergency_sessions")
+        .select(
+          "id,status,is_test_mode,location_status,recording_status,started_at,ended_at,last_location_at,last_latitude,last_longitude,last_accuracy_m,resolution_note",
+        )
+        .eq("owner_id", uid)
+        .order("started_at", { ascending: false })
+        .limit(10),
+      supabase
+        .from("notification_logs")
+        .select(
+          "id,session_id,contact_id,channel,status,is_test_mode,attempt_count,provider_message_id,provider_status,provider_error_code,error_message,sent_at,delivered_at,read_at,created_at",
+        )
+        .order("created_at", { ascending: false })
+        .limit(30),
+      supabase
+        .from("evidence_files")
+        .select(
+          "id,session_id,owner_id,media_type,storage_path,duration_seconds,sha256,mime_type,file_size_bytes,consent_confirmed_at,retention_days,retention_until,uploaded_at,created_at,deleted_at",
+        )
+        .eq("owner_id", uid)
+        .is("deleted_at", null)
+        .order("created_at", { ascending: false })
+        .limit(20),
+      supabase
+        .from("guardian_invitations")
+        .select(
+          "id,owner_id,invited_email,guardian_label,scope_view_sessions,scope_view_live_location,scope_view_location_history,scope_view_evidence,status,expires_at,accepted_by,accepted_at,revoked_at,created_at",
+        )
+        .eq("owner_id", uid)
+        .order("created_at", { ascending: false })
+        .limit(20),
+      supabase
+        .from("guardian_grants")
+        .select(
+          "id,owner_id,guardian_user_id,guardian_label,guardian_email,can_view_sessions,can_view_live_location,can_view_location_history,can_view_evidence,status,granted_at,revoked_at",
+        )
+        .eq("owner_id", uid)
+        .order("granted_at", { ascending: false }),
+      supabase
+        .from("guardian_audit_logs")
+        .select("id,owner_id,actor_user_id,grant_id,invitation_id,session_id,event_type,metadata,created_at")
+        .eq("owner_id", uid)
+        .order("created_at", { ascending: false })
+        .limit(25),
+      supabase.rpc("get_pending_guardian_invitations"),
+      supabase.rpc("get_guardian_shared_data"),
+    ]);
+
+    const firstAuthErr = [
+      contactsRes.error,
+      sessionsRes.error,
+      logsRes.error,
+      evidenceRes.error,
+      outInvRes.error,
+      outGrantsRes.error,
+      auditRes.error,
+      pendingInvRes.error,
+      sharedRes.error,
+    ].find((err) => isAuthSessionError(err));
+
+    if (firstAuthErr) {
+      handleAuthExpired();
+      return;
+    }
+
+    if (contactsRes.error) setError(contactsRes.error.message);
+    else setContacts((contactsRes.data ?? []) as Contact[]);
+
+    if (sessionsRes.error) setError(sessionsRes.error.message);
+    else setSessions((sessionsRes.data ?? []) as EmergencySession[]);
+
+    if (!logsRes.error) setNotificationLogs((logsRes.data ?? []) as NotificationLog[]);
+    if (!evidenceRes.error) setEvidenceFiles((evidenceRes.data ?? []) as EvidenceFile[]);
+    if (!outInvRes.error) setOutgoingInvitations((outInvRes.data ?? []) as GuardianInvitation[]);
+    if (!outGrantsRes.error) setOutgoingGrants((outGrantsRes.data ?? []) as GuardianGrant[]);
+    if (!auditRes.error) setAuditLogs((auditRes.data ?? []) as GuardianAuditLog[]);
+    if (!pendingInvRes.error) {
+      setIncomingInvitations((pendingInvRes.data ?? []) as PendingIncomingInvitation[]);
+    }
+    if (!sharedRes.error && sharedRes.data?.grants) {
+      setSharedData(sharedRes.data.grants as GuardianSharedGrantData[]);
+    }
+  }, [clearSignedInState, handleAuthExpired, supabase]);
+
+  useEffect(() => {
+    if (!supabase) return;
+    void loadData();
+    const { data } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+      setUser(nextSession?.user ?? null);
+      setAuthChecked(true);
+      if (!nextSession) {
+        clearSignedInState();
+      } else {
+        window.setTimeout(() => void loadData(), 0);
+      }
+    });
+    return () => data.subscription.unsubscribe();
+  }, [clearSignedInState, loadData, supabase]);
+
+  if (configError) {
+    return (
+      <main className="shell" style={{ maxWidth: 540, paddingTop: 70 }}>
+        <div className="danger-box">{configError}</div>
+      </main>
+    );
+  }
+
+  if (!authChecked || !supabase) {
+    return (
+      <main className="shell" style={{ maxWidth: 540, paddingTop: 70 }}>
+        <div className="panel muted">Checking authentication session...</div>
+      </main>
+    );
+  }
+
+  if (!session || !user) {
+    return <AuthPanel supabase={supabase} pendingInviteToken={inviteToken} />;
+  }
+
+  const activeSession = sessions.find((s) => s.status === "active") ?? null;
+
+  return (
+    <main className="shell">
+      <header className="topbar">
+        <div>
+          <div className="brand">SAFEGUARD</div>
+          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+            GUARDIAN CONSOLE · {user.email ?? "Signed in"}
+          </div>
+        </div>
+        <div className="row">
+          <span className="pill green">
+            <span className="dot" />
+            Authenticated
+          </span>
+          <button
+            type="button"
+            className="button secondary sm"
+            onClick={() => void supabase.auth.signOut()}
+          >
+            Sign out
+          </button>
+        </div>
+      </header>
+
+      <section className="stack-sm" style={{ marginBottom: 20 }}>
+        <div className="eyebrow">Personal safety network</div>
+        <h1 style={{ fontSize: "clamp(28px, 5vw, 44px)", lineHeight: 1.08, margin: 0 }}>
+          Your safety, connected.
+        </h1>
+        <p className="muted" style={{ margin: 0 }}>
+          Manage trusted contacts, run safe SOS tests, record visible consent-based evidence, and control guardian access.
+        </p>
+      </section>
+
+      {message && (
+        <div className="ok-box" role="status" style={{ marginBottom: 14 }}>
+          {message}
+        </div>
+      )}
+      {error && (
+        <div className="danger-box" role="alert" style={{ marginBottom: 14 }}>
+          {error}
+        </div>
+      )}
+
+      <div className="notice" style={{ marginBottom: 18 }}>
+        Web dashboard limitation: browser GPS and MediaRecorder run only while this browser tab remains active and unlocked. Continuous background tracking belongs to the native iOS milestone.
+      </div>
+
+      <nav className="tabs" aria-label="Dashboard sections">
+        <button
+          type="button"
+          className={`tab ${tab === "sos" ? "active" : ""}`}
+          onClick={() => setTab("sos")}
+        >
+          SOS &amp; Contacts
+          {activeSession ? (activeSession.is_test_mode ? " (Test Active)" : " (LIVE)") : ""}
+        </button>
+        <button
+          type="button"
+          className={`tab ${tab === "evidence" ? "active" : ""}`}
+          onClick={() => setTab("evidence")}
+        >
+          Evidence ({evidenceFiles.length})
+        </button>
+        <button
+          type="button"
+          className={`tab ${tab === "guardians" ? "active" : ""}`}
+          onClick={() => setTab("guardians")}
+        >
+          Guardian Access
+          {incomingInvitations.length > 0 ? ` (${incomingInvitations.length} invite)` : ""}
+        </button>
+      </nav>
+
+      {tab === "sos" && (
+        <>
+          <div className="grid">
+            <SosPanel
+              supabase={supabase}
+              userId={user.id}
+              activeSession={activeSession}
+              contacts={contacts}
+              notificationLogs={notificationLogs}
+              onRefresh={loadData}
+              onAuthExpired={handleAuthExpired}
+              onStatusMessage={setMessage}
+              onErrorMessage={setError}
+            />
+            <ContactsPanel
+              supabase={supabase}
+              userId={user.id}
+              contacts={contacts}
+              onRefresh={loadData}
+              onAuthExpired={handleAuthExpired}
+              onStatusMessage={setMessage}
+              onErrorMessage={setError}
+            />
+          </div>
+
+          <section className="panel stack" style={{ marginTop: 18 }}>
+            <div className="row between">
+              <div>
+                <div className="eyebrow">Activity</div>
+                <h2 style={{ margin: "6px 0 0" }}>Recent emergency sessions</h2>
+              </div>
+              <button type="button" className="button secondary sm" onClick={() => void loadData()}>
+                Refresh
+              </button>
+            </div>
+            {sessions.length === 0 ? (
+              <p className="muted" style={{ margin: 0 }}>
+                No emergency sessions recorded yet.
+              </p>
+            ) : (
+              sessions.map((item) => {
+                const freshness = classifyLocationFreshness(item.last_location_at);
+                return (
+                  <div className="contact" key={item.id}>
+                    <div>
+                      <div className="row">
+                        <strong>{item.status.toUpperCase()}</strong>
+                        {item.is_test_mode && <span className="pill amber">TEST MODE</span>}
+                        <span className="pill" style={{ padding: "2px 8px", fontSize: 11 }}>
+                          {item.location_status.replace("_", " ")}
+                        </span>
+                      </div>
+                      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                        Started {new Date(item.started_at).toLocaleString()}
+                        {item.ended_at ? ` · Ended ${new Date(item.ended_at).toLocaleString()}` : ""}
+                      </div>
+                      {item.resolution_note && (
+                        <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                          Note: {item.resolution_note}
+                        </div>
+                      )}
+                      {item.last_latitude !== null && item.last_longitude !== null && (
+                        <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                          {freshness.label} ·{" "}
+                          <a
+                            target="_blank"
+                            rel="noreferrer"
+                            href={`https://maps.google.com/?q=${item.last_latitude},${item.last_longitude}`}
+                          >
+                            Open last location ↗
+                          </a>
+                        </div>
+                      )}
+                    </div>
+                    <span className="pill mono">{item.id.slice(0, 8)}</span>
+                  </div>
+                );
+              })
+            )}
+          </section>
+        </>
+      )}
+
+      {tab === "evidence" && (
+        <EvidencePanel
+          supabase={supabase}
+          userId={user.id}
+          activeSession={activeSession}
+          evidenceFiles={evidenceFiles}
+          onRefresh={loadData}
+          onAuthExpired={handleAuthExpired}
+          onStatusMessage={setMessage}
+          onErrorMessage={setError}
+        />
+      )}
+
+      {tab === "guardians" && (
+        <GuardianAccessPanel
+          supabase={supabase}
+          userId={user.id}
+          initialInviteToken={inviteToken}
+          outgoingInvitations={outgoingInvitations}
+          outgoingGrants={outgoingGrants}
+          incomingInvitations={incomingInvitations}
+          sharedData={sharedData}
+          auditLogs={auditLogs}
+          onRefresh={loadData}
+          onAuthExpired={handleAuthExpired}
+          onStatusMessage={setMessage}
+          onErrorMessage={setError}
+        />
+      )}
+
+      <footer className="muted" style={{ fontSize: 12, marginTop: 26, lineHeight: 1.6 }}>
+        SAFEGUARD is a personal-safety aid, not a replacement for emergency services (dial 112 in India). Verify notification delivery independently, configure retention policies, and complete physical iPhone testing before relying on this system.
+      </footer>
+    </main>
+  );
+}

@@ -1,0 +1,31 @@
+name: Guardian web CI
+
+on:
+  push:
+    branches: [main, "feature/**"]
+    paths:
+      - "apps/guardian-web/**"
+      - ".github/workflows/guardian-web-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/guardian-web/**"
+      - ".github/workflows/guardian-web-ci.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/guardian-web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/guardian-web/package.json
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
