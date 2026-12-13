@@ -11,13 +11,16 @@ import {
   type EvidenceRetentionDays,
 } from "../lib/evidence";
 import { isAuthSessionError } from "../lib/sos";
-import type { EmergencySession, EvidenceFile } from "../lib/types";
+import type { EmergencySession, EvidenceFile, RetentionHealth } from "../lib/types";
+
+const MAX_EVIDENCE_BYTES = 50 * 1024 * 1024;
 
 interface EvidencePanelProps {
   supabase: SupabaseClient;
   userId: string;
   activeSession: EmergencySession | null;
   evidenceFiles: EvidenceFile[];
+  retentionHealth: RetentionHealth | null;
   onRefresh: () => Promise<void>;
   onAuthExpired: () => void;
   onStatusMessage: (msg: string) => void;
@@ -29,6 +32,7 @@ export function EvidencePanel({
   userId,
   activeSession,
   evidenceFiles,
+  retentionHealth,
   onRefresh,
   onAuthExpired,
   onStatusMessage,
@@ -95,6 +99,11 @@ export function EvidencePanel({
     onStatusMessage("");
 
     try {
+      if (params.blob.size > MAX_EVIDENCE_BYTES) {
+        onErrorMessage("Recording exceeds the 50 MiB storage limit per clip.");
+        return;
+      }
+
       await supabase
         .from("emergency_sessions")
         .update({ recording_status: "uploading" })
@@ -278,6 +287,43 @@ export function EvidencePanel({
     setBusyId(null);
   }
 
+  async function toggleRetentionHold(file: EvidenceFile) {
+    let reason: string | null = null;
+    if (!file.retention_hold) {
+      const prompted = window.prompt("Enter a short reason for placing a retention hold (prevents automated expiry purge):", "Incident review in progress");
+      if (prompted === null) return;
+      reason = prompted.trim();
+      if (!reason) {
+        onErrorMessage("A non-empty reason is required when placing a retention hold.");
+        return;
+      }
+    }
+
+    setBusyId(file.id);
+    onErrorMessage("");
+    const { error } = await supabase
+      .from("evidence_files")
+      .update({
+        retention_hold: !file.retention_hold,
+        retention_hold_reason: !file.retention_hold ? reason : null,
+      })
+      .eq("id", file.id)
+      .eq("owner_id", userId);
+
+    if (error) {
+      if (isAuthSessionError(error)) onAuthExpired();
+      else onErrorMessage(error.message);
+    } else {
+      onStatusMessage(
+        !file.retention_hold
+          ? "Retention hold placed. Automated purge will skip this file."
+          : "Retention hold cleared. Standard retention schedule applies.",
+      );
+      await onRefresh();
+    }
+    setBusyId(null);
+  }
+
   async function deleteEvidence(file: EvidenceFile) {
     if (!window.confirm("Permanently delete this evidence recording and its storage object?")) {
       return;
@@ -331,6 +377,22 @@ export function EvidencePanel({
       <div className="notice">
         Visible, user-initiated recording only. No silent or covert background capture. Recording stops if you close or suspend this browser tab; continuous mobile capture requires the native iOS app.
       </div>
+
+      {retentionHealth && (
+        <div className="subpanel row between" style={{ fontSize: 12 }}>
+          <span className="muted">
+            Automated retention: <strong>{retentionHealth.held_count}</strong> held ·{" "}
+            <strong>{retentionHealth.due_count}</strong> due ·{" "}
+            <strong>{retentionHealth.failed_count}</strong> failed
+          </span>
+          {retentionHealth.last_run && (
+            <span className="muted">
+              Last scheduler run ({retentionHealth.last_run.status}):{" "}
+              {new Date(retentionHealth.last_run.started_at).toLocaleString()}
+            </span>
+          )}
+        </div>
+      )}
 
       {!activeSession ? (
         <div className="subpanel muted" style={{ fontSize: 13 }}>
@@ -446,10 +508,25 @@ export function EvidencePanel({
                   <span className="pill" style={{ padding: "2px 8px", fontSize: 11 }}>
                     {formatDurationSeconds(file.duration_seconds)} · {formatFileSize(file.file_size_bytes)}
                   </span>
+                  {file.retention_hold && (
+                    <span className="pill amber" style={{ padding: "2px 8px", fontSize: 11 }}>
+                      Hold: {file.retention_hold_reason ?? "Active"}
+                    </span>
+                  )}
+                  {file.deletion_status === "failed" && (
+                    <span className="pill red" style={{ padding: "2px 8px", fontSize: 11 }}>
+                      Purge failed ({file.deletion_attempts}/5)
+                    </span>
+                  )}
                 </div>
                 <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>
                   Recorded {new Date(file.created_at).toLocaleString()} · Expires {new Date(file.retention_until).toLocaleDateString()}
                 </div>
+                {file.last_deletion_error && (
+                  <div className="error" style={{ fontSize: 11, marginTop: 2 }}>
+                    Last purge error: {file.last_deletion_error}
+                  </div>
+                )}
                 {file.sha256 && (
                   <div className="mono muted" style={{ fontSize: 11, marginTop: 2 }}>
                     SHA-256: {file.sha256.slice(0, 24)}...
@@ -476,6 +553,14 @@ export function EvidencePanel({
                   onClick={() => void openSignedEvidence(file)}
                 >
                   View (60s URL)
+                </button>
+                <button
+                  type="button"
+                  className="button secondary sm"
+                  disabled={busyId === file.id}
+                  onClick={() => void toggleRetentionHold(file)}
+                >
+                  {file.retention_hold ? "Release hold" : "Hold"}
                 </button>
                 <button
                   type="button"

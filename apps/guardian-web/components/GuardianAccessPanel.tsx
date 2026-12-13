@@ -63,16 +63,15 @@ export function GuardianAccessPanel({
     expiresAt: string;
   } | null>(null);
 
-  // Incoming token input
+  // Incoming token input & clock for expiry display
   const [manualToken, setManualToken] = useState(initialInviteToken ?? "");
   const [busy, setBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    if (initialInviteToken) {
-      setManualToken(initialInviteToken);
-      setSubTab("guardian");
-    }
-  }, [initialInviteToken]);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   async function handleCreateInvitation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -480,7 +479,7 @@ export function GuardianAccessPanel({
               </p>
             ) : (
               outgoingInvitations.map((inv) => {
-                const isExpiredClock = inv.status === "pending" && Date.parse(inv.expires_at) <= Date.now();
+                const isExpiredClock = inv.status === "pending" && Date.parse(inv.expires_at) <= nowMs;
                 const displayStatus = isExpiredClock ? "expired" : inv.status;
                 return (
                   <div className="contact" key={inv.id}>

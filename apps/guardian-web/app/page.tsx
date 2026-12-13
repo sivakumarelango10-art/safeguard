@@ -1,13 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import Link from "next/link";
 import type { Session, SupabaseClient, User } from "@supabase/supabase-js";
+import { AccountPanel } from "../components/AccountPanel";
 import { AuthPanel } from "../components/AuthPanel";
 import { ContactsPanel } from "../components/ContactsPanel";
 import { EvidencePanel } from "../components/EvidencePanel";
 import { GuardianAccessPanel } from "../components/GuardianAccessPanel";
 import { SosPanel } from "../components/SosPanel";
-import { getSupabaseBrowserClient } from "../lib/supabase";
+import { tryGetSupabaseBrowserClient } from "../lib/supabase";
 import { classifyLocationFreshness, isAuthSessionError } from "../lib/sos";
 import type {
   Contact,
@@ -19,24 +21,94 @@ import type {
   GuardianSharedGrantData,
   NotificationLog,
   PendingIncomingInvitation,
+  ProfileData,
+  RetentionHealth,
 } from "../lib/types";
 
-type DashboardTab = "sos" | "evidence" | "guardians";
+type DashboardTab = "sos" | "evidence" | "guardians" | "account";
+
+const subscribeNoop = () => () => {};
+
+async function fetchDashboardSnapshot(client: SupabaseClient, uid: string) {
+  return Promise.all([
+    client.from("profiles").select("id,full_name,phone_number,created_at").eq("id", uid).maybeSingle(),
+    client.from("trusted_contacts").select("*").eq("owner_id", uid).order("slot", { ascending: true }),
+    client
+      .from("emergency_sessions")
+      .select(
+        "id,status,is_test_mode,location_status,recording_status,started_at,ended_at,last_location_at,last_latitude,last_longitude,last_accuracy_m,resolution_note",
+      )
+      .eq("owner_id", uid)
+      .order("started_at", { ascending: false })
+      .limit(10),
+    client
+      .from("notification_logs")
+      .select(
+        "id,session_id,contact_id,channel,status,is_test_mode,attempt_count,provider_message_id,provider_status,provider_error_code,error_message,sent_at,delivered_at,read_at,created_at",
+      )
+      .order("created_at", { ascending: false })
+      .limit(30),
+    client
+      .from("evidence_files")
+      .select(
+        "id,session_id,owner_id,media_type,storage_path,duration_seconds,sha256,mime_type,file_size_bytes,consent_confirmed_at,retention_days,retention_until,retention_hold,retention_hold_reason,deletion_status,deletion_attempts,last_deletion_error,uploaded_at,created_at,deleted_at",
+      )
+      .eq("owner_id", uid)
+      .is("deleted_at", null)
+      .order("created_at", { ascending: false })
+      .limit(20),
+    client.rpc("get_retention_health"),
+    client
+      .from("guardian_invitations")
+      .select(
+        "id,owner_id,invited_email,guardian_label,scope_view_sessions,scope_view_live_location,scope_view_location_history,scope_view_evidence,status,expires_at,accepted_by,accepted_at,revoked_at,created_at",
+      )
+      .eq("owner_id", uid)
+      .order("created_at", { ascending: false })
+      .limit(20),
+    client
+      .from("guardian_grants")
+      .select(
+        "id,owner_id,guardian_user_id,guardian_label,guardian_email,can_view_sessions,can_view_live_location,can_view_location_history,can_view_evidence,status,granted_at,revoked_at",
+      )
+      .eq("owner_id", uid)
+      .order("granted_at", { ascending: false }),
+    client
+      .from("guardian_audit_logs")
+      .select("id,owner_id,actor_user_id,grant_id,invitation_id,session_id,event_type,metadata,created_at")
+      .eq("owner_id", uid)
+      .order("created_at", { ascending: false })
+      .limit(25),
+    client.rpc("get_pending_guardian_invitations"),
+    client.rpc("get_guardian_shared_data"),
+  ]);
+}
 
 export default function GuardianPage() {
-  const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
-  const [configError, setConfigError] = useState("");
+  const isClient = useSyncExternalStore(
+    subscribeNoop,
+    () => true,
+    () => false,
+  );
+  const { client: supabase, error: configError } = isClient
+    ? tryGetSupabaseBrowserClient()
+    : { client: null, error: null };
+
+  const inviteToken = isClient
+    ? new URLSearchParams(window.location.search).get("invite")
+    : null;
+
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const [tab, setTab] = useState<DashboardTab | null>(null);
 
-  const [tab, setTab] = useState<DashboardTab>("sos");
-  const [inviteToken, setInviteToken] = useState<string | null>(null);
-
+  const [profile, setProfile] = useState<ProfileData | null>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [sessions, setSessions] = useState<EmergencySession[]>([]);
   const [notificationLogs, setNotificationLogs] = useState<NotificationLog[]>([]);
   const [evidenceFiles, setEvidenceFiles] = useState<EvidenceFile[]>([]);
+  const [retentionHealth, setRetentionHealth] = useState<RetentionHealth | null>(null);
   const [outgoingInvitations, setOutgoingInvitations] = useState<GuardianInvitation[]>([]);
   const [outgoingGrants, setOutgoingGrants] = useState<GuardianGrant[]>([]);
   const [incomingInvitations, setIncomingInvitations] = useState<PendingIncomingInvitation[]>([]);
@@ -46,20 +118,13 @@ export default function GuardianPage() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const token = new URLSearchParams(window.location.search).get("invite");
-    if (token) {
-      setInviteToken(token);
-      setTab("guardians");
-    }
-  }, []);
-
   const clearSignedInState = useCallback(() => {
+    setProfile(null);
     setContacts([]);
     setSessions([]);
     setNotificationLogs([]);
     setEvidenceFiles([]);
+    setRetentionHealth(null);
     setOutgoingInvitations([]);
     setOutgoingGrants([]);
     setIncomingInvitations([]);
@@ -74,14 +139,65 @@ export default function GuardianPage() {
     setError("Your sign-in session expired. Sign in again to continue.");
   }, [clearSignedInState]);
 
-  useEffect(() => {
-    try {
-      setSupabase(getSupabaseBrowserClient());
-    } catch (err) {
-      setConfigError(err instanceof Error ? err.message : "Supabase client configuration is missing.");
-      setAuthChecked(true);
-    }
-  }, []);
+  const applyDashboardResults = useCallback(
+    (results: Awaited<ReturnType<typeof fetchDashboardSnapshot>>) => {
+      const [
+        profileRes,
+        contactsRes,
+        sessionsRes,
+        logsRes,
+        evidenceRes,
+        retentionRes,
+        outInvRes,
+        outGrantsRes,
+        auditRes,
+        pendingInvRes,
+        sharedRes,
+      ] = results;
+
+      const firstAuthErr = [
+        profileRes.error,
+        contactsRes.error,
+        sessionsRes.error,
+        logsRes.error,
+        evidenceRes.error,
+        retentionRes.error,
+        outInvRes.error,
+        outGrantsRes.error,
+        auditRes.error,
+        pendingInvRes.error,
+        sharedRes.error,
+      ].find((err) => isAuthSessionError(err));
+
+      if (firstAuthErr) {
+        handleAuthExpired();
+        return;
+      }
+
+      if (!profileRes.error && profileRes.data) setProfile(profileRes.data as ProfileData);
+      if (contactsRes.error) setError(contactsRes.error.message);
+      else setContacts((contactsRes.data ?? []) as Contact[]);
+
+      if (sessionsRes.error) setError(sessionsRes.error.message);
+      else setSessions((sessionsRes.data ?? []) as EmergencySession[]);
+
+      if (!logsRes.error) setNotificationLogs((logsRes.data ?? []) as NotificationLog[]);
+      if (!evidenceRes.error) setEvidenceFiles((evidenceRes.data ?? []) as EvidenceFile[]);
+      if (!retentionRes.error && retentionRes.data) {
+        setRetentionHealth(retentionRes.data as RetentionHealth);
+      }
+      if (!outInvRes.error) setOutgoingInvitations((outInvRes.data ?? []) as GuardianInvitation[]);
+      if (!outGrantsRes.error) setOutgoingGrants((outGrantsRes.data ?? []) as GuardianGrant[]);
+      if (!auditRes.error) setAuditLogs((auditRes.data ?? []) as GuardianAuditLog[]);
+      if (!pendingInvRes.error) {
+        setIncomingInvitations((pendingInvRes.data ?? []) as PendingIncomingInvitation[]);
+      }
+      if (!sharedRes.error && sharedRes.data?.grants) {
+        setSharedData(sharedRes.data.grants as GuardianSharedGrantData[]);
+      }
+    },
+    [handleAuthExpired],
+  );
 
   const loadData = useCallback(async () => {
     if (!supabase) return;
@@ -101,112 +217,35 @@ export default function GuardianPage() {
       return;
     }
 
-    const uid = auth.session.user.id;
-
-    const [
-      contactsRes,
-      sessionsRes,
-      logsRes,
-      evidenceRes,
-      outInvRes,
-      outGrantsRes,
-      auditRes,
-      pendingInvRes,
-      sharedRes,
-    ] = await Promise.all([
-      supabase
-        .from("trusted_contacts")
-        .select("*")
-        .eq("owner_id", uid)
-        .order("slot", { ascending: true }),
-      supabase
-        .from("emergency_sessions")
-        .select(
-          "id,status,is_test_mode,location_status,recording_status,started_at,ended_at,last_location_at,last_latitude,last_longitude,last_accuracy_m,resolution_note",
-        )
-        .eq("owner_id", uid)
-        .order("started_at", { ascending: false })
-        .limit(10),
-      supabase
-        .from("notification_logs")
-        .select(
-          "id,session_id,contact_id,channel,status,is_test_mode,attempt_count,provider_message_id,provider_status,provider_error_code,error_message,sent_at,delivered_at,read_at,created_at",
-        )
-        .order("created_at", { ascending: false })
-        .limit(30),
-      supabase
-        .from("evidence_files")
-        .select(
-          "id,session_id,owner_id,media_type,storage_path,duration_seconds,sha256,mime_type,file_size_bytes,consent_confirmed_at,retention_days,retention_until,uploaded_at,created_at,deleted_at",
-        )
-        .eq("owner_id", uid)
-        .is("deleted_at", null)
-        .order("created_at", { ascending: false })
-        .limit(20),
-      supabase
-        .from("guardian_invitations")
-        .select(
-          "id,owner_id,invited_email,guardian_label,scope_view_sessions,scope_view_live_location,scope_view_location_history,scope_view_evidence,status,expires_at,accepted_by,accepted_at,revoked_at,created_at",
-        )
-        .eq("owner_id", uid)
-        .order("created_at", { ascending: false })
-        .limit(20),
-      supabase
-        .from("guardian_grants")
-        .select(
-          "id,owner_id,guardian_user_id,guardian_label,guardian_email,can_view_sessions,can_view_live_location,can_view_location_history,can_view_evidence,status,granted_at,revoked_at",
-        )
-        .eq("owner_id", uid)
-        .order("granted_at", { ascending: false }),
-      supabase
-        .from("guardian_audit_logs")
-        .select("id,owner_id,actor_user_id,grant_id,invitation_id,session_id,event_type,metadata,created_at")
-        .eq("owner_id", uid)
-        .order("created_at", { ascending: false })
-        .limit(25),
-      supabase.rpc("get_pending_guardian_invitations"),
-      supabase.rpc("get_guardian_shared_data"),
-    ]);
-
-    const firstAuthErr = [
-      contactsRes.error,
-      sessionsRes.error,
-      logsRes.error,
-      evidenceRes.error,
-      outInvRes.error,
-      outGrantsRes.error,
-      auditRes.error,
-      pendingInvRes.error,
-      sharedRes.error,
-    ].find((err) => isAuthSessionError(err));
-
-    if (firstAuthErr) {
-      handleAuthExpired();
-      return;
-    }
-
-    if (contactsRes.error) setError(contactsRes.error.message);
-    else setContacts((contactsRes.data ?? []) as Contact[]);
-
-    if (sessionsRes.error) setError(sessionsRes.error.message);
-    else setSessions((sessionsRes.data ?? []) as EmergencySession[]);
-
-    if (!logsRes.error) setNotificationLogs((logsRes.data ?? []) as NotificationLog[]);
-    if (!evidenceRes.error) setEvidenceFiles((evidenceRes.data ?? []) as EvidenceFile[]);
-    if (!outInvRes.error) setOutgoingInvitations((outInvRes.data ?? []) as GuardianInvitation[]);
-    if (!outGrantsRes.error) setOutgoingGrants((outGrantsRes.data ?? []) as GuardianGrant[]);
-    if (!auditRes.error) setAuditLogs((auditRes.data ?? []) as GuardianAuditLog[]);
-    if (!pendingInvRes.error) {
-      setIncomingInvitations((pendingInvRes.data ?? []) as PendingIncomingInvitation[]);
-    }
-    if (!sharedRes.error && sharedRes.data?.grants) {
-      setSharedData(sharedRes.data.grants as GuardianSharedGrantData[]);
-    }
-  }, [clearSignedInState, handleAuthExpired, supabase]);
+    const results = await fetchDashboardSnapshot(supabase, auth.session.user.id);
+    applyDashboardResults(results);
+  }, [applyDashboardResults, clearSignedInState, supabase]);
 
   useEffect(() => {
     if (!supabase) return;
-    void loadData();
+    let active = true;
+
+    supabase.auth.getSession().then(async ({ data: auth, error: sessionErr }) => {
+      if (!active) return;
+      if (sessionErr) {
+        setError(sessionErr.message);
+        setAuthChecked(true);
+        return;
+      }
+
+      setSession(auth.session);
+      setUser(auth.session?.user ?? null);
+      setAuthChecked(true);
+
+      if (!auth.session?.user) {
+        clearSignedInState();
+        return;
+      }
+
+      const results = await fetchDashboardSnapshot(supabase, auth.session.user.id);
+      if (active) applyDashboardResults(results);
+    });
+
     const { data } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession);
       setUser(nextSession?.user ?? null);
@@ -217,8 +256,12 @@ export default function GuardianPage() {
         window.setTimeout(() => void loadData(), 0);
       }
     });
-    return () => data.subscription.unsubscribe();
-  }, [clearSignedInState, loadData, supabase]);
+
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
+  }, [applyDashboardResults, clearSignedInState, loadData, supabase]);
 
   if (configError) {
     return (
@@ -228,7 +271,7 @@ export default function GuardianPage() {
     );
   }
 
-  if (!authChecked || !supabase) {
+  if (!isClient || !authChecked || !supabase) {
     return (
       <main className="shell" style={{ maxWidth: 540, paddingTop: 70 }}>
         <div className="panel muted">Checking authentication session...</div>
@@ -241,6 +284,7 @@ export default function GuardianPage() {
   }
 
   const activeSession = sessions.find((s) => s.status === "active") ?? null;
+  const activeTab: DashboardTab = tab ?? (inviteToken ? "guardians" : "sos");
 
   return (
     <main className="shell">
@@ -277,24 +321,24 @@ export default function GuardianPage() {
       </section>
 
       {message && (
-        <div className="ok-box" role="status" style={{ marginBottom: 14 }}>
+        <div className="ok-box" role="status" aria-live="polite" style={{ marginBottom: 14 }}>
           {message}
         </div>
       )}
       {error && (
-        <div className="danger-box" role="alert" style={{ marginBottom: 14 }}>
+        <div className="danger-box" role="alert" aria-live="assertive" style={{ marginBottom: 14 }}>
           {error}
         </div>
       )}
 
       <div className="notice" style={{ marginBottom: 18 }}>
-        Web dashboard limitation: browser GPS and MediaRecorder run only while this browser tab remains active and unlocked. Continuous background tracking belongs to the native iOS milestone.
+        Web dashboard limitation: browser GPS and MediaRecorder run only while this browser tab remains active and unlocked. Continuous background tracking belongs to the native iOS app.
       </div>
 
       <nav className="tabs" aria-label="Dashboard sections">
         <button
           type="button"
-          className={`tab ${tab === "sos" ? "active" : ""}`}
+          className={`tab ${activeTab === "sos" ? "active" : ""}`}
           onClick={() => setTab("sos")}
         >
           SOS &amp; Contacts
@@ -302,22 +346,29 @@ export default function GuardianPage() {
         </button>
         <button
           type="button"
-          className={`tab ${tab === "evidence" ? "active" : ""}`}
+          className={`tab ${activeTab === "evidence" ? "active" : ""}`}
           onClick={() => setTab("evidence")}
         >
           Evidence ({evidenceFiles.length})
         </button>
         <button
           type="button"
-          className={`tab ${tab === "guardians" ? "active" : ""}`}
+          className={`tab ${activeTab === "guardians" ? "active" : ""}`}
           onClick={() => setTab("guardians")}
         >
           Guardian Access
           {incomingInvitations.length > 0 ? ` (${incomingInvitations.length} invite)` : ""}
         </button>
+        <button
+          type="button"
+          className={`tab ${activeTab === "account" ? "active" : ""}`}
+          onClick={() => setTab("account")}
+        >
+          Account &amp; Privacy
+        </button>
       </nav>
 
-      {tab === "sos" && (
+      {activeTab === "sos" && (
         <>
           <div className="grid">
             <SosPanel
@@ -400,12 +451,13 @@ export default function GuardianPage() {
         </>
       )}
 
-      {tab === "evidence" && (
+      {activeTab === "evidence" && (
         <EvidencePanel
           supabase={supabase}
           userId={user.id}
           activeSession={activeSession}
           evidenceFiles={evidenceFiles}
+          retentionHealth={retentionHealth}
           onRefresh={loadData}
           onAuthExpired={handleAuthExpired}
           onStatusMessage={setMessage}
@@ -413,7 +465,7 @@ export default function GuardianPage() {
         />
       )}
 
-      {tab === "guardians" && (
+      {activeTab === "guardians" && (
         <GuardianAccessPanel
           supabase={supabase}
           userId={user.id}
@@ -430,8 +482,25 @@ export default function GuardianPage() {
         />
       )}
 
+      {activeTab === "account" && (
+        <AccountPanel
+          supabase={supabase}
+          userId={user.id}
+          userEmail={user.email ?? ""}
+          profile={profile}
+          activeSession={activeSession}
+          retentionHealth={retentionHealth}
+          onRefresh={loadData}
+          onAuthExpired={handleAuthExpired}
+          onStatusMessage={setMessage}
+          onErrorMessage={setError}
+        />
+      )}
+
       <footer className="muted" style={{ fontSize: 12, marginTop: 26, lineHeight: 1.6 }}>
-        SAFEGUARD is a personal-safety aid, not a replacement for emergency services (dial 112 in India). Verify notification delivery independently, configure retention policies, and complete physical iPhone testing before relying on this system.
+        SAFEGUARD is a personal-safety aid, not a replacement for emergency services (dial 112 in India). Verify notification delivery independently, configure retention policies, and complete physical iPhone testing before relying on this system.{" "}
+        <Link href="/privacy" style={{ color: "#d4d4d8" }}>Privacy Draft</Link> ·{" "}
+        <Link href="/terms" style={{ color: "#d4d4d8" }}>Terms Draft</Link>
       </footer>
     </main>
   );

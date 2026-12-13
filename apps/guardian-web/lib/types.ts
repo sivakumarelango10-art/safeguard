@@ -1,3 +1,10 @@
+export type ProfileData = {
+  id: string;
+  full_name: string;
+  phone_number: string | null;
+  created_at: string;
+};
+
 export type Contact = {
   id: string;
   slot: number;
@@ -66,9 +73,30 @@ export type EvidenceFile = {
   consent_confirmed_at: string;
   retention_days: 7 | 30 | 90;
   retention_until: string;
+  retention_hold: boolean;
+  retention_hold_reason: string | null;
+  deletion_status: "active" | "purged" | "failed";
+  deletion_attempts: number;
+  last_deletion_error: string | null;
   uploaded_at: string | null;
   created_at: string;
   deleted_at: string | null;
+};
+
+export type RetentionHealth = {
+  due_count: number;
+  held_count: number;
+  failed_count: number;
+  last_run: {
+    status: string;
+    trigger_source: string;
+    scanned_count: number;
+    purged_count: number;
+    failed_count: number;
+    skipped_hold_count: number;
+    started_at: string;
+    completed_at: string | null;
+  } | null;
 };
 
 export type GuardianInvitation = {

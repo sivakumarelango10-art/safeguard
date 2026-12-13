@@ -39,9 +39,22 @@ export function SosPanel({
   const [confirmingStart, setConfirmingStart] = useState(false);
   const [busy, setBusy] = useState(false);
   const [resolutionNote, setResolutionNote] = useState("");
-  const [geoPermission, setGeoPermission] = useState<string>("unknown");
-  const [trackingState, setTrackingState] = useState<SessionLocationStatus>(
-    activeSession?.location_status ?? "pending",
+  const [geoPermission, setGeoPermission] = useState<string>(() =>
+    typeof navigator !== "undefined" && !navigator.geolocation ? "unavailable" : "unknown",
+  );
+  const [trackingOverride, setTrackingOverride] = useState<{
+    sessionId: string;
+    status: SessionLocationStatus;
+  } | null>(null);
+  const trackingState: SessionLocationStatus =
+    activeSession && trackingOverride?.sessionId === activeSession.id
+      ? trackingOverride.status
+      : (activeSession?.location_status ?? "pending");
+  const setTrackingStateForSession = useCallback(
+    (sessionId: string, status: SessionLocationStatus) => {
+      setTrackingOverride({ sessionId, status });
+    },
+    [],
   );
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== "undefined" ? navigator.onLine : true,
@@ -56,9 +69,6 @@ export function SosPanel({
 
   useEffect(() => {
     activeIdRef.current = activeSession?.id ?? null;
-    if (activeSession) {
-      setTrackingState(activeSession.location_status);
-    }
   }, [activeSession]);
 
   useEffect(() => {
@@ -93,8 +103,6 @@ export function SosPanel({
           status.addEventListener("change", onPermChange);
         })
         .catch(() => setGeoPermission("unavailable"));
-    } else if (typeof navigator === "undefined" || !navigator.geolocation) {
-      setGeoPermission("unavailable");
     }
 
     return () => {
@@ -181,18 +189,18 @@ export function SosPanel({
           return;
         }
         setQueuedPoints((prev) => enqueuePendingLocationPoint(prev, point));
-        setTrackingState("error");
+        setTrackingStateForSession(sessionId, "error");
       } else {
-        setTrackingState("tracking");
+        setTrackingStateForSession(sessionId, "tracking");
       }
     },
-    [onAuthExpired, stopLocationWatch, supabase, userId],
+    [onAuthExpired, setTrackingStateForSession, stopLocationWatch, supabase, userId],
   );
 
   const startLocationWatch = useCallback(
     (sessionId: string) => {
       if (typeof navigator === "undefined" || !navigator.geolocation) {
-        setTrackingState("unavailable");
+        setTrackingStateForSession(sessionId, "unavailable");
         return;
       }
       stopLocationWatch();
@@ -209,7 +217,7 @@ export function SosPanel({
               : geoError.code === geoError.POSITION_UNAVAILABLE
                 ? "unavailable"
                 : "error";
-          setTrackingState(mapped);
+          setTrackingStateForSession(sessionId, mapped);
           if (mapped === "permission_denied") setGeoPermission("denied");
 
           await supabase
@@ -226,7 +234,7 @@ export function SosPanel({
         { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 },
       );
     },
-    [onErrorMessage, saveLocationFix, stopLocationWatch, supabase, userId],
+    [onErrorMessage, saveLocationFix, setTrackingStateForSession, stopLocationWatch, supabase, userId],
   );
 
   async function dispatchNotifications(sessionId: string, isTest: boolean) {
@@ -307,8 +315,6 @@ export function SosPanel({
         }
       }
 
-      setTrackingState(initialLocStatus);
-
       const { data: created, error: createError } = await supabase
         .from("emergency_sessions")
         .insert({
@@ -343,6 +349,7 @@ export function SosPanel({
       }
 
       activeIdRef.current = created.id;
+      setTrackingStateForSession(created.id, initialLocStatus);
 
       if (initialCoords) {
         await supabase.from("location_points").insert({

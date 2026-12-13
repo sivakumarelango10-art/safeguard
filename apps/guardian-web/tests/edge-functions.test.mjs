@@ -12,6 +12,14 @@ import {
   shouldTransitionDeliveryStatus,
   verifyMetaSignature,
 } from "../../../supabase/functions/whatsapp-webhook/logic.ts";
+import {
+  authorizePurgeRequest,
+  summarizeRunStatus,
+} from "../../../supabase/functions/purge-expired-evidence/logic.ts";
+import {
+  DELETE_CONFIRMATION_PHRASE,
+  validateDeleteConfirmation,
+} from "../../../supabase/functions/delete-account/logic.ts";
 
 test("buildCorsHeaders restricts origin to allowlist without wildcard", () => {
   const allowed = buildCorsHeaders("https://app.safeguard.in", "http://localhost:3000, https://app.safeguard.in");
@@ -109,4 +117,43 @@ test("extractMetaWebhookStatuses and shouldTransitionDeliveryStatus enforce mono
   assert.equal(shouldTransitionDeliveryStatus("delivered", "sent"), false);
   assert.equal(shouldTransitionDeliveryStatus("delivered", "failed"), false);
   assert.equal(shouldTransitionDeliveryStatus("simulated", "delivered"), false);
+});
+
+test("authorizePurgeRequest enforces cron secret or service key fail-closed", () => {
+  assert.equal(
+    authorizePurgeRequest({
+      cronHeader: null,
+      authHeader: null,
+      expectedCronSecret: null,
+      expectedServiceKey: null,
+    }).status,
+    503,
+  );
+  assert.equal(
+    authorizePurgeRequest({
+      cronHeader: "wrong",
+      authHeader: null,
+      expectedCronSecret: "secret123",
+      expectedServiceKey: "svc456",
+    }).status,
+    401,
+  );
+  assert.equal(
+    authorizePurgeRequest({
+      cronHeader: "secret123",
+      authHeader: null,
+      expectedCronSecret: "secret123",
+      expectedServiceKey: "svc456",
+    }).ok,
+    true,
+  );
+  assert.equal(summarizeRunStatus(2, 0), "completed");
+  assert.equal(summarizeRunStatus(1, 1), "completed_with_errors");
+  assert.equal(summarizeRunStatus(0, 2), "failed");
+});
+
+test("validateDeleteConfirmation enforces exact confirmation phrase", () => {
+  assert.equal(validateDeleteConfirmation({ confirmation: DELETE_CONFIRMATION_PHRASE }).ok, true);
+  assert.equal(validateDeleteConfirmation({ confirmation: "delete" }).ok, false);
+  assert.equal(validateDeleteConfirmation(null).ok, false);
 });

@@ -8,3 +8,8 @@ out/
 *.xcuserstate
 DerivedData/
 .build/
+*.xcconfig
+!*.xcconfig.example
+apps/ios/Safeguard.xcodeproj/
+apps/guardian-web/tsconfig.tsbuildinfo
+supabase/.temp/
