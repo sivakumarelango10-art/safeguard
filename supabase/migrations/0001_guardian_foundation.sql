@@ -11,7 +11,7 @@ create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
 security definer
-set search_path = public
+set search_path = ''
 as $$
 begin
   insert into public.profiles (id, full_name, phone_number)
@@ -39,9 +39,12 @@ create table public.trusted_contacts (
   whatsapp_opt_in boolean not null default false,
   is_active boolean not null default true,
   created_at timestamptz not null default now(),
-  unique (owner_id, slot),
   unique (owner_id, phone_number)
 );
+
+create unique index active_contact_slots_unique
+on public.trusted_contacts(owner_id, slot)
+where is_active = true;
 
 create table public.emergency_sessions (
   id uuid primary key default gen_random_uuid(),
