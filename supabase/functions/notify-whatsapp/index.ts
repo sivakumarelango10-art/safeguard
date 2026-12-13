@@ -1,10 +1,23 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 
+const allowedOrigin = Deno.env.get("APP_ORIGIN") ?? "http://localhost:3000";
 const corsHeaders = {
-  "Access-Control-Allow-Origin": Deno.env.get("APP_ORIGIN") ?? "*",
+  "Access-Control-Allow-Origin": allowedOrigin,
+  "Vary": "Origin",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
+
+function getProjectKey(legacyName: string, keyMapName: string): string | null {
+  const legacy = Deno.env.get(legacyName);
+  if (legacy) return legacy;
+  try {
+    const keyMap = JSON.parse(Deno.env.get(keyMapName) ?? "{}") as Record<string, string>;
+    return keyMap.default ?? Object.values(keyMap)[0] ?? null;
+  } catch {
+    return null;
+  }
+}
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -21,8 +34,8 @@ Deno.serve(async (req) => {
   if (!authorization?.startsWith("Bearer ")) return json({ error: "Unauthorized" }, 401);
 
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
-  const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
-  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  const anonKey = getProjectKey("SUPABASE_ANON_KEY", "SUPABASE_PUBLISHABLE_KEYS");
+  const serviceRoleKey = getProjectKey("SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEYS");
   const accessToken = authorization.slice("Bearer ".length);
 
   const metaToken = Deno.env.get("META_WHATSAPP_ACCESS_TOKEN");
