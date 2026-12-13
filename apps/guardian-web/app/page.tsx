@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import type { Session, User } from "@supabase/supabase-js";
+import type { Session, SupabaseClient, User } from "@supabase/supabase-js";
 import { AuthPanel } from "../components/AuthPanel";
 import { ContactsPanel } from "../components/ContactsPanel";
 import { EvidencePanel } from "../components/EvidencePanel";
@@ -24,7 +24,8 @@ import type {
 type DashboardTab = "sos" | "evidence" | "guardians";
 
 export default function GuardianPage() {
-  const [supabase] = useState(() => getSupabaseBrowserClient());
+  const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
+  const [configError, setConfigError] = useState("");
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -73,7 +74,17 @@ export default function GuardianPage() {
     setError("Your sign-in session expired. Sign in again to continue.");
   }, [clearSignedInState]);
 
+  useEffect(() => {
+    try {
+      setSupabase(getSupabaseBrowserClient());
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : "Supabase client configuration is missing.");
+      setAuthChecked(true);
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
+    if (!supabase) return;
     const { data: auth, error: sessionErr } = await supabase.auth.getSession();
     if (sessionErr) {
       setError(sessionErr.message);
@@ -194,6 +205,7 @@ export default function GuardianPage() {
   }, [clearSignedInState, handleAuthExpired, supabase]);
 
   useEffect(() => {
+    if (!supabase) return;
     void loadData();
     const { data } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession);
@@ -208,7 +220,15 @@ export default function GuardianPage() {
     return () => data.subscription.unsubscribe();
   }, [clearSignedInState, loadData, supabase]);
 
-  if (!authChecked) {
+  if (configError) {
+    return (
+      <main className="shell" style={{ maxWidth: 540, paddingTop: 70 }}>
+        <div className="danger-box">{configError}</div>
+      </main>
+    );
+  }
+
+  if (!authChecked || !supabase) {
     return (
       <main className="shell" style={{ maxWidth: 540, paddingTop: 70 }}>
         <div className="panel muted">Checking authentication session...</div>
