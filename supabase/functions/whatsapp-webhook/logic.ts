@@ -1,3 +1,7 @@
+import { constantTimeEqualBytes, constantTimeEqualStrings } from "../_shared/ops.ts";
+
+export { constantTimeEqualStrings };
+
 export type WebhookStatus = "sent" | "delivered" | "read" | "failed";
 
 export interface ParsedWebhookStatus {
@@ -15,20 +19,6 @@ const STATUS_RANK: Record<string, number> = {
   read: 3,
   failed: 4,
 };
-
-export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff === 0;
-}
-
-export function constantTimeEqualStrings(a: string, b: string): boolean {
-  const enc = new TextEncoder();
-  return constantTimeEqual(enc.encode(a), enc.encode(b));
-}
 
 export function hexToBytes(hex: string): Uint8Array | null {
   if (!/^[0-9a-f]+$/i.test(hex) || hex.length % 2 !== 0) return null;
@@ -58,15 +48,16 @@ export async function verifyMetaSignature(
   );
   const bodyCopy = new Uint8Array(rawBody);
   const expectedSig = new Uint8Array(await crypto.subtle.sign("HMAC", key, bodyCopy));
-  return constantTimeEqual(expectedSig, providedBytes);
+  return constantTimeEqualBytes(expectedSig, providedBytes);
 }
 
 export function shouldTransitionDeliveryStatus(currentStatus: string, nextStatus: WebhookStatus): boolean {
   if (currentStatus === "simulated" || currentStatus === "skipped") return false;
+  if (currentStatus === nextStatus) return false;
   if (currentStatus === "delivered" && nextStatus === "sent") return false;
   if (currentStatus === "read" && (nextStatus === "sent" || nextStatus === "delivered")) return false;
   if ((currentStatus === "delivered" || currentStatus === "read") && nextStatus === "failed") return false;
-  return (STATUS_RANK[nextStatus] ?? 0) >= (STATUS_RANK[currentStatus] ?? 0);
+  return (STATUS_RANK[nextStatus] ?? 0) > (STATUS_RANK[currentStatus] ?? 0);
 }
 
 export function extractMetaWebhookStatuses(payload: unknown): ParsedWebhookStatus[] {

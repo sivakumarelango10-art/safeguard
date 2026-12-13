@@ -1,30 +1,9 @@
+export { buildCorsHeaders, parseAllowedOrigins } from "../_shared/ops.ts";
+
 export const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
-
-export function parseAllowedOrigins(rawOriginConfig: string | undefined): string[] {
-  const configured = (rawOriginConfig ?? "http://localhost:3000")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  return configured.length > 0 ? configured : ["http://localhost:3000"];
-}
-
-export function buildCorsHeaders(requestOrigin: string | null, rawOriginConfig: string | undefined): Record<string, string> {
-  const allowedOrigins = parseAllowedOrigins(rawOriginConfig);
-  const matchedOrigin =
-    requestOrigin && allowedOrigins.includes(requestOrigin)
-      ? requestOrigin
-      : allowedOrigins[0];
-
-  return {
-    "Access-Control-Allow-Origin": matchedOrigin,
-    "Vary": "Origin",
-    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-  };
-}
 
 export function validateNotifyRequestBody(payload: unknown):
   | { ok: true; sessionId: string; idempotencyKey: string | null; dryRun: boolean }

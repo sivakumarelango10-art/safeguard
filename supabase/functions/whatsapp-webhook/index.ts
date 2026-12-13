@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { logStructured, resolveCorrelationId } from "../_shared/ops.ts";
 import {
   constantTimeEqualStrings,
   extractMetaWebhookStatuses,
@@ -20,6 +21,7 @@ function getProjectKey(legacyName: string, keyMapName: string, singleName: strin
 }
 
 Deno.serve(async (req) => {
+  const correlationId = resolveCorrelationId(req.headers);
   if (req.method === "GET") {
     const verifyToken = Deno.env.get("META_WEBHOOK_VERIFY_TOKEN");
     if (!verifyToken) {
@@ -93,6 +95,7 @@ Deno.serve(async (req) => {
   });
 
   let updated = 0;
+  let deduped = 0;
   for (const item of statuses) {
     const { data: existing } = await admin
       .from("notification_logs")
@@ -101,6 +104,7 @@ Deno.serve(async (req) => {
       .maybeSingle();
 
     if (!existing || !shouldTransitionDeliveryStatus(existing.status, item.status)) {
+      if (existing && existing.status === item.status) deduped += 1;
       continue;
     }
 
@@ -128,8 +132,14 @@ Deno.serve(async (req) => {
     if (!error) updated += 1;
   }
 
-  return new Response(JSON.stringify({ processed: statuses.length, updated }), {
+  logStructured("whatsapp-webhook", "info", correlationId, "statuses_processed", {
+    processed: statuses.length,
+    updated,
+    deduped,
+  });
+
+  return new Response(JSON.stringify({ processed: statuses.length, updated, deduped, correlationId }), {
     status: 200,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "x-request-id": correlationId },
   });
 });

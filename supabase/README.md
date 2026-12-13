@@ -17,6 +17,8 @@ Never edit previously applied migrations. Current migrations in `supabase/migrat
    - Hardens `evidence_files` with `owner_id`, `consent_confirmed_at`, `retention_days` (`7|30|90`), `retention_until`, and owner `INSERT`/`UPDATE`/`DELETE` RLS policies with prefix enforcement.
    - Adds consent-based Guardian Access tables (`guardian_invitations`, `guardian_grants`, `guardian_audit_logs`), column-level restriction hiding `token_hash`, scoped RLS, and `SECURITY DEFINER` RPCs (`create_guardian_invitation`, `get_pending_guardian_invitations`, `accept_guardian_invitation`, `decline_guardian_invitation`, `revoke_guardian_invitation`, `update_guardian_grant_scopes`, `revoke_guardian_grant`, `get_guardian_shared_data`, `record_guardian_evidence_view`, `expire_overdue_guardian_invitations`).
 4. `20261213085952_polish_rls_policies.sql` — consolidates owner/guardian `SELECT` policies and wraps `auth.jwt()` in `(select auth.jwt())` for RLS query performance.
+5. `20261213093457_production_hardening_retention_and_export.sql` — enforces 50 MiB upload limit and audio/video MIME allowlist on `emergency-evidence`, adds retention holds and retry metadata on `evidence_files`, creates `evidence_retention_runs` + `get_retention_health()`, rate-limits `create_guardian_invitation` (10/hour), adds `export_my_safeguard_data()`, and schedules hourly `pg_cron` + `pg_net` calls via `private.invoke_evidence_retention_purge()`.
+6. `20261213095532_move_pg_net_to_extensions.sql` — registers `pg_net` in the `extensions` schema cleanly (pausing and restoring the retention cron job without `CASCADE`).
 
 > **CLI v3.6.0 note:** Always include `--remote` when targeting the hosted Supabase project (`npx supabase migration list --remote`, `npx supabase db push --dry-run --remote`, `npx supabase db push --remote`).
 
@@ -36,6 +38,7 @@ Set these secrets in Supabase Edge Function secrets (never in the web app or `NE
 - `APP_ORIGIN` (comma-separated allowed origins, e.g. `http://localhost:3000,https://your-guardian-domain`)
 - `META_WEBHOOK_VERIFY_TOKEN` (for `whatsapp-webhook` `GET` subscription challenge)
 - `META_APP_SECRET` (for `whatsapp-webhook` `POST` `X-Hub-Signature-256` HMAC-SHA256 verification)
+- `CRON_PURGE_SECRET` (shared secret matching Vault secret `safeguard_cron_purge_secret` for `purge-expired-evidence`)
 
 Without Meta credentials configured, `notify-whatsapp` keeps live WhatsApp dispatch disabled (`503`) while **Safe Test Mode** (`is_test_mode = true` or `dryRun = true`) simulates alerts cleanly without calling Meta.
 
@@ -57,8 +60,10 @@ From repository root (using `--use-api` if Docker is not running locally):
 - `npx supabase secrets set --env-file PATH_TO_SECURE_ENV_FILE`
 - `npx supabase functions deploy notify-whatsapp --use-api --remote=udgdchfztvddmppilyer`
 - `npx supabase functions deploy whatsapp-webhook --no-verify-jwt --use-api --remote=udgdchfztvddmppilyer`
+- `npx supabase functions deploy purge-expired-evidence --no-verify-jwt --use-api --remote=udgdchfztvddmppilyer`
+- `npx supabase functions deploy delete-account --use-api --remote=udgdchfztvddmppilyer`
 
-`whatsapp-webhook` intentionally sets `verify_jwt = false` in `supabase/config.toml` because Meta webhook requests are authenticated via `META_WEBHOOK_VERIFY_TOKEN` (`GET`) and `X-Hub-Signature-256` HMAC-SHA256 using `META_APP_SECRET` (`POST`).
+`whatsapp-webhook` and `purge-expired-evidence` set `verify_jwt = false` in `supabase/config.toml` because Meta webhook calls verify `X-Hub-Signature-256` HMAC-SHA256 and scheduled retention calls verify `x-cron-secret` / service-role Bearer credentials in constant time.
 
 ## 7. Security follow-up required before production
 

@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { logStructured, resolveCorrelationId } from "../_shared/ops.ts";
 import {
   buildCorsHeaders,
   buildWhatsAppTemplatePayload,
@@ -27,11 +28,17 @@ function sleep(ms: number): Promise<void> {
 }
 
 Deno.serve(async (req) => {
+  const correlationId = resolveCorrelationId(req.headers);
   const corsHeaders = buildCorsHeaders(req.headers.get("Origin"), Deno.env.get("APP_ORIGIN"));
   const json = (body: unknown, status = 200, extraHeaders: Record<string, string> = {}) =>
     new Response(JSON.stringify(body), {
       status,
-      headers: { ...corsHeaders, ...extraHeaders, "Content-Type": "application/json" },
+      headers: {
+        ...corsHeaders,
+        ...extraHeaders,
+        "x-request-id": correlationId,
+        "Content-Type": "application/json",
+      },
     });
 
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
@@ -306,10 +313,18 @@ Deno.serve(async (req) => {
     session_id: emergency.id,
     owner_id: authData.user.id,
     event_type: "live_dispatch",
-    details: { requested: outcomes.length, accepted: sent, failed },
+    details: { requested: outcomes.length, accepted: sent, failed, correlation_id: correlationId },
+  });
+
+  logStructured("notify-whatsapp", failed > 0 ? "warn" : "info", correlationId, "live_dispatch_complete", {
+    sessionPrefix: emergency.id.slice(0, 8),
+    requested: outcomes.length,
+    acceptedByProvider: sent,
+    failed,
   });
 
   return json({
+    correlationId,
     simulated: false,
     mode: "live",
     requested: outcomes.length,

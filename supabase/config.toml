@@ -5,3 +5,9 @@ verify_jwt = true
 
 [functions.whatsapp-webhook]
 verify_jwt = false
+
+[functions.purge-expired-evidence]
+verify_jwt = false
+
+[functions.delete-account]
+verify_jwt = true
