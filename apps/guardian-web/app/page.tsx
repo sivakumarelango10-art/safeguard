@@ -134,12 +134,16 @@ export default function GuardianPage() {
   }
 
   async function sendEmergencyNotification(id: string) {
-    const { error: invokeError } = await supabase.functions.invoke("notify-whatsapp", { body: { sessionId: id } });
+    const { data, error: invokeError } = await supabase.functions.invoke("notify-whatsapp", { body: { sessionId: id } });
     if (invokeError) {
       setError("SOS session is active, but WhatsApp dispatch could not be confirmed: " + invokeError.message);
       return;
     }
-    setMessage("WhatsApp notification dispatch requested. Check notification delivery status; a request is not proof of delivery.");
+    setMessage(
+      "WhatsApp provider accepted " + (data?.acceptedByProvider ?? 0) +
+      " of " + (data?.requested ?? 0) +
+      " notification requests. Provider acceptance is not proof of delivery."
+    );
   }
 
   async function activateSOS() {
