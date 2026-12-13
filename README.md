@@ -16,12 +16,13 @@ This repository is being initialized. The first implementation milestone is the 
 - Never expose Supabase secret/service-role keys in browser or mobile code.
 - Never treat a queued or accepted message as delivered; preserve provider delivery status.
 
-## Planned components
+## Planned & Implemented Components
 
-- apps/guardian-web — Next.js Guardian dashboard.
-- apps/ios — native SwiftUI client (subsequent milestone).
-- supabase/migrations — PostgreSQL schema and RLS policies.
-- supabase/functions — server-side integrations such as WhatsApp notification dispatch.
+- `apps/guardian-web` — Next.js Guardian dashboard (auth, trusted contacts CRUD, Safe Test Mode SOS, visible evidence capture, guardian access, data export/deletion).
+- `apps/ios` — Native SwiftUI iOS client source & XcodeGen project (requires macOS/Xcode and physical iPhone validation; see `apps/ios/README.md`).
+- `supabase/migrations` — PostgreSQL schema, RLS policies, retention holds, guardian access RPCs, and `pg_cron` retention scheduling.
+- `supabase/functions` — Edge Functions (`notify-whatsapp`, `whatsapp-webhook`, `purge-expired-evidence`, `delete-account`).
+- `docs/` — [iOS roadmap](docs/ios-roadmap.md), [operations & recovery](docs/operations-and-recovery.md), and [security & privacy](docs/security-and-privacy.md).
 
 ## Local setup
 

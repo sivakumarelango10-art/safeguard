@@ -1,0 +1,39 @@
+name: Safeguard
+options:
+  bundleIdPrefix: com.safeguard
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  Supabase:
+    url: https://github.com/supabase-community/supabase-swift
+    from: "2.0.0"
+targets:
+  Safeguard:
+    type: application
+    platform: iOS
+    sources:
+      - path: Safeguard
+        excludes:
+          - Config/Debug.xcconfig.example
+    info:
+      path: Safeguard/Info.plist
+    entitlements:
+      path: Safeguard/Safeguard.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.safeguard.app
+        INFOPLIST_FILE: Safeguard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Safeguard/Safeguard.entitlements
+        SWIFT_VERSION: "5.10"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: false
+    dependencies:
+      - package: Supabase
+        product: Supabase
+  SafeguardTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: Safeguard

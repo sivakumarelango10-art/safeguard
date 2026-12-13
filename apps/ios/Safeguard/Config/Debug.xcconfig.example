@@ -1,0 +1,5 @@
+// Copy to Debug.xcconfig (gitignored) and fill with your public Supabase values.
+// NEVER put SUPABASE_SECRET_KEY or service_role keys in an iOS xcconfig!
+SUPABASE_URL = https:/$()/YOUR_PROJECT_REF.supabase.co
+SUPABASE_PUBLISHABLE_KEY = sb_publishable_REPLACE_ME
+SAFEGUARD_APP_DOMAIN = your-safeguard-domain.example.com
