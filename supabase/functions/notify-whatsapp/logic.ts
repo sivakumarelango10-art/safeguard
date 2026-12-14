@@ -33,6 +33,115 @@ export function validateNotifyRequestBody(payload: unknown):
   return { ok: true, sessionId, idempotencyKey, dryRun };
 }
 
+export function isLiveWhatsAppEnabled(flagValue: string | null | undefined): boolean {
+  return flagValue === "true";
+}
+
+export function hasRequiredMetaDispatchConfig(config: {
+  metaToken?: string | null;
+  phoneNumberId?: string | null;
+  graphVersion?: string | null;
+  templateName?: string | null;
+}): boolean {
+  return Boolean(
+    config.metaToken?.trim() &&
+      config.phoneNumberId?.trim() &&
+      config.graphVersion?.trim() &&
+      config.templateName?.trim(),
+  );
+}
+
+export function isReadinessRequestBody(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  return (payload as Record<string, unknown>).action === "readiness";
+}
+
+export type WhatsAppReadinessReason =
+  | "dispatch_switch_disabled"
+  | "provider_config_missing"
+  | "dispatch_permitted";
+
+export interface WhatsAppReadinessResponse {
+  source: "supabase_edge_function";
+  dispatchSwitchEnabled: boolean;
+  providerConfigPresent: boolean;
+  dispatchPermitted: boolean;
+  metaSenderAndTemplateApprovalVerified: false;
+  reason: WhatsAppReadinessReason;
+  note: string;
+}
+
+export function evaluateWhatsAppReadiness(params: {
+  liveFlag: string | null | undefined;
+  hasMetaCredentials: boolean;
+}): WhatsAppReadinessResponse {
+  const dispatchSwitchEnabled = isLiveWhatsAppEnabled(params.liveFlag);
+  const providerConfigPresent = params.hasMetaCredentials === true;
+  const dispatchPermitted = dispatchSwitchEnabled && providerConfigPresent;
+
+  if (!dispatchSwitchEnabled) {
+    return {
+      source: "supabase_edge_function",
+      dispatchSwitchEnabled: false,
+      providerConfigPresent,
+      dispatchPermitted: false,
+      metaSenderAndTemplateApprovalVerified: false,
+      reason: "dispatch_switch_disabled",
+      note: "Live WhatsApp dispatch switch is disabled on the Edge Function. Emergency SOS and GPS remain active without WhatsApp alerts.",
+    };
+  }
+
+  if (!providerConfigPresent) {
+    return {
+      source: "supabase_edge_function",
+      dispatchSwitchEnabled: true,
+      providerConfigPresent: false,
+      dispatchPermitted: false,
+      metaSenderAndTemplateApprovalVerified: false,
+      reason: "provider_config_missing",
+      note: "Live dispatch switch is enabled, but required Meta provider configuration is missing on the Edge Function. Dispatch remains blocked.",
+    };
+  }
+
+  return {
+    source: "supabase_edge_function",
+    dispatchSwitchEnabled: true,
+    providerConfigPresent: true,
+    dispatchPermitted: true,
+    metaSenderAndTemplateApprovalVerified: false,
+    reason: "dispatch_permitted",
+    note: "Edge Function dispatch switch is enabled and provider credentials are present, permitting dispatch attempts. Meta sender status and template approval are not verified by environment variables.",
+  };
+}
+
+export function evaluateLiveDispatchGate(params: {
+  isTestSession: boolean;
+  dryRun: boolean;
+  liveFlag: string | null | undefined;
+  hasMetaCredentials: boolean;
+}): { action: "simulate" } | { action: "reject"; status: 503; error: string } | { action: "allow_live" } {
+  if (params.isTestSession || params.dryRun) {
+    return { action: "simulate" };
+  }
+  if (!isLiveWhatsAppEnabled(params.liveFlag)) {
+    return {
+      action: "reject",
+      status: 503,
+      error:
+        "Live WhatsApp emergency alerts are disabled on the server. SOS remains active; call 112 or contact trusted people directly.",
+    };
+  }
+  if (!params.hasMetaCredentials) {
+    return {
+      action: "reject",
+      status: 503,
+      error:
+        "WhatsApp provider is not configured. Live notifications remain disabled; SOS stays active — call 112 or contact trusted people directly.",
+    };
+  }
+  return { action: "allow_live" };
+}
+
 export function isRetryableHttpStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }

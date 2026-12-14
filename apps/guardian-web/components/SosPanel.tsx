@@ -5,10 +5,14 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   classifyLocationFreshness,
   enqueuePendingLocationPoint,
+  extractEdgeFunctionError,
   formatNotificationStatus,
   generateIdempotencyKey,
   isAuthSessionError,
+  runSosActivation,
+  runSosCloseSession,
   type PendingLocationPoint,
+  type WhatsAppReadinessState,
 } from "../lib/sos";
 import type { Contact, EmergencySession, NotificationLog, SessionLocationStatus } from "../lib/types";
 
@@ -18,6 +22,7 @@ interface SosPanelProps {
   activeSession: EmergencySession | null;
   contacts: Contact[];
   notificationLogs: NotificationLog[];
+  whatsappReadiness: WhatsAppReadinessState;
   onRefresh: () => Promise<void>;
   onAuthExpired: () => void;
   onStatusMessage: (msg: string) => void;
@@ -30,12 +35,12 @@ export function SosPanel({
   activeSession,
   contacts,
   notificationLogs,
+  whatsappReadiness,
   onRefresh,
   onAuthExpired,
   onStatusMessage,
   onErrorMessage,
 }: SosPanelProps) {
-  const [safeTestMode, setSafeTestMode] = useState(true);
   const [confirmingStart, setConfirmingStart] = useState(false);
   const [busy, setBusy] = useState(false);
   const [resolutionNote, setResolutionNote] = useState("");
@@ -75,14 +80,12 @@ export function SosPanel({
     queueRef.current = queuedPoints;
   }, [queuedPoints]);
 
-  // Refresh location freshness clock every 5 seconds while a session is active
   useEffect(() => {
     if (!activeSession) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 5000);
     return () => window.clearInterval(timer);
   }, [activeSession]);
 
-  // Track browser online/offline state and geolocation permission
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
@@ -237,45 +240,41 @@ export function SosPanel({
     [onErrorMessage, saveLocationFix, setTrackingStateForSession, stopLocationWatch, supabase, userId],
   );
 
-  async function dispatchNotifications(sessionId: string, isTest: boolean) {
-    const idempotencyKey = generateIdempotencyKey(isTest ? "test" : "live");
+  const liveWhatsAppReady = whatsappReadiness.checked && whatsappReadiness.dispatchPermitted;
+
+  async function retryWhatsAppDispatch(sessionId: string) {
+    if (!liveWhatsAppReady || busy) return;
+
+    setBusy(true);
+    onErrorMessage("");
+    onStatusMessage("");
+
+    const idempotencyKey = generateIdempotencyKey("live");
     const { data, error } = await supabase.functions.invoke("notify-whatsapp", {
-      body: {
-        sessionId,
-        idempotencyKey,
-        dryRun: isTest,
-      },
+      body: { sessionId, idempotencyKey },
     });
 
     if (error) {
-      if (isAuthSessionError(error)) {
+      const parsedError = await extractEdgeFunctionError(error);
+      if (isAuthSessionError(parsedError)) {
         onAuthExpired();
+        setBusy(false);
         return;
       }
       onErrorMessage(
-        `SOS session is active, but WhatsApp dispatch was not completed: ${error.message}. Call 112 or contact people directly.`,
-      );
-      return;
-    }
-
-    if (data?.simulated) {
-      onStatusMessage(
-        `Safe test mode: simulated alert check for ${data.requested ?? 0} opted-in contact(s). Zero live WhatsApp messages sent.`,
+        `SOS session remains active, but WhatsApp dispatch was not completed: ${parsedError.message}. Call 112 or contact trusted people directly.`,
       );
     } else {
       onStatusMessage(
-        `Meta WhatsApp API accepted ${data?.acceptedByProvider ?? 0} of ${data?.requested ?? 0} request(s). Acceptance is not delivery confirmation.`,
+        `Meta API accepted ${data?.acceptedByProvider ?? 0} of ${data?.requested ?? 0} request(s). Acceptance does not confirm delivery.`,
       );
+      await onRefresh();
     }
-    await onRefresh();
+    setBusy(false);
   }
 
   async function activateSOS() {
     if (activatingLockRef.current || busy || activeSession) return;
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
-      onErrorMessage("You appear to be offline. Reconnect to start an online SOS session, or call 112 immediately.");
-      return;
-    }
 
     activatingLockRef.current = true;
     setBusy(true);
@@ -284,108 +283,110 @@ export function SosPanel({
     onStatusMessage("");
 
     try {
-      // Verify auth session is genuinely active before starting SOS
-      const { data: userData, error: userErr } = await supabase.auth.getUser();
-      if (userErr || !userData.user) {
-        onAuthExpired();
-        return;
-      }
-
-      // Attempt immediate GPS fix, but NEVER abort SOS creation if GPS fails or is denied
-      let initialCoords: GeolocationCoordinates | null = null;
-      let initialLocStatus: SessionLocationStatus = "pending";
-
-      if (typeof navigator === "undefined" || !navigator.geolocation) {
-        initialLocStatus = "unavailable";
-      } else {
-        try {
-          const position = await new Promise<GeolocationPosition>((resolve, reject) => {
-            navigator.geolocation.getCurrentPosition(resolve, reject, {
-              enableHighAccuracy: true,
-              timeout: 10000,
-              maximumAge: 0,
+      const outcome = await runSosActivation({
+        userId,
+        whatsappReadiness,
+        isOnline: typeof navigator === "undefined" ? true : navigator.onLine,
+        verifyAuthUser: async () => {
+          const { data, error } = await supabase.auth.getUser();
+          return { userId: data.user?.id ?? null, authError: error };
+        },
+        captureInitialPosition: async () => {
+          if (typeof navigator === "undefined" || !navigator.geolocation) {
+            return { ok: false, status: "unavailable" };
+          }
+          try {
+            const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+              navigator.geolocation.getCurrentPosition(resolve, reject, {
+                enableHighAccuracy: true,
+                timeout: 10000,
+                maximumAge: 0,
+              });
             });
+            return {
+              ok: true,
+              latitude: position.coords.latitude,
+              longitude: position.coords.longitude,
+              accuracy: Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : null,
+            };
+          } catch (geoErr) {
+            const code = (geoErr as GeolocationPositionError | undefined)?.code;
+            if (code === 1) {
+              setGeoPermission("denied");
+              return { ok: false, status: "permission_denied" };
+            }
+            return { ok: false, status: code === 2 ? "unavailable" : "error" };
+          }
+        },
+        createSessionRecord: async (input) => {
+          const { data, error } = await supabase
+            .from("emergency_sessions")
+            .insert(input)
+            .select("id")
+            .single();
+          return { id: data?.id ?? null, error };
+        },
+        recordInitialLocationAndEvent: async ({ sessionId, ownerId, coords, locationStatus }) => {
+          if (coords) {
+            await supabase.from("location_points").insert({
+              session_id: sessionId,
+              latitude: coords.latitude,
+              longitude: coords.longitude,
+              accuracy_m: coords.accuracy,
+            });
+            await supabase.from("emergency_session_events").insert({
+              session_id: sessionId,
+              owner_id: ownerId,
+              event_type: "location_acquired",
+              details: { accuracy_m: coords.accuracy },
+            });
+          } else {
+            await supabase.from("emergency_session_events").insert({
+              session_id: sessionId,
+              owner_id: ownerId,
+              event_type:
+                locationStatus === "permission_denied"
+                  ? "location_denied"
+                  : locationStatus === "unavailable"
+                    ? "location_unavailable"
+                    : "location_error",
+              details: { status: locationStatus },
+            });
+          }
+        },
+        startLocationWatch: (sessionId) => {
+          activeIdRef.current = sessionId;
+          setTrackingStateForSession(sessionId, "tracking");
+          startLocationWatch(sessionId);
+        },
+        invokeWhatsAppDispatch: async ({ sessionId, idempotencyKey }) => {
+          const { data, error } = await supabase.functions.invoke("notify-whatsapp", {
+            body: { sessionId, idempotencyKey },
           });
-          initialCoords = position.coords;
-          initialLocStatus = "tracking";
-        } catch (geoErr) {
-          const code = (geoErr as GeolocationPositionError | undefined)?.code;
-          initialLocStatus = code === 1 ? "permission_denied" : code === 2 ? "unavailable" : "error";
-          if (code === 1) setGeoPermission("denied");
-        }
-      }
+          if (!error) return { data, error: null };
+          const parsedError = await extractEdgeFunctionError(error);
+          return { data: null, error: parsedError };
+        },
+      });
 
-      const { data: created, error: createError } = await supabase
-        .from("emergency_sessions")
-        .insert({
-          owner_id: userId,
-          status: "active",
-          is_test_mode: safeTestMode,
-          location_status: initialLocStatus,
-          last_latitude: initialCoords?.latitude ?? null,
-          last_longitude: initialCoords?.longitude ?? null,
-          last_accuracy_m: initialCoords?.accuracy ?? null,
-        })
-        .select("id")
-        .single();
-
-      if (createError) {
-        if (isAuthSessionError(createError)) {
+      if (!outcome.ok) {
+        if (outcome.authExpired) {
           onAuthExpired();
           return;
         }
-        if (createError.code === "23505") {
-          onErrorMessage("An active emergency session already exists. Loaded your active session.");
+        onErrorMessage(outcome.errorMessage);
+        if (outcome.duplicateSession) {
           await onRefresh();
-          return;
         }
-        onErrorMessage(createError.message);
         return;
       }
 
-      if (!created) {
-        onErrorMessage("Could not confirm SOS session creation.");
-        return;
+      activeIdRef.current = outcome.sessionId;
+      setTrackingStateForSession(outcome.sessionId, outcome.locationStatus);
+      onStatusMessage(outcome.statusMessage);
+      if (outcome.warningMessage) {
+        onErrorMessage(outcome.warningMessage);
       }
-
-      activeIdRef.current = created.id;
-      setTrackingStateForSession(created.id, initialLocStatus);
-
-      if (initialCoords) {
-        await supabase.from("location_points").insert({
-          session_id: created.id,
-          latitude: initialCoords.latitude,
-          longitude: initialCoords.longitude,
-          accuracy_m: initialCoords.accuracy,
-        });
-        await supabase.from("emergency_session_events").insert({
-          session_id: created.id,
-          owner_id: userId,
-          event_type: "location_acquired",
-          details: { accuracy_m: initialCoords.accuracy },
-        });
-      } else {
-        await supabase.from("emergency_session_events").insert({
-          session_id: created.id,
-          owner_id: userId,
-          event_type:
-            initialLocStatus === "permission_denied"
-              ? "location_denied"
-              : initialLocStatus === "unavailable"
-                ? "location_unavailable"
-                : "location_error",
-          details: { status: initialLocStatus },
-        });
-        onErrorMessage(
-          `SOS session created without GPS coordinates (${initialLocStatus.replace("_", " ")}).`,
-        );
-      }
-
-      if (initialLocStatus !== "permission_denied" && initialLocStatus !== "unavailable") {
-        startLocationWatch(created.id);
-      }
-
-      await dispatchNotifications(created.id, safeTestMode);
       await onRefresh();
     } finally {
       activatingLockRef.current = false;
@@ -398,38 +399,39 @@ export function SosPanel({
     const promptText =
       targetStatus === "resolved"
         ? "Mark this emergency session as resolved (I am safe)?"
-        : "Cancel this emergency session as a false alarm / drill?";
+        : "Cancel this emergency session?";
     if (!window.confirm(promptText)) return;
 
     setBusy(true);
     onErrorMessage("");
     onStatusMessage("");
-    stopLocationWatch();
 
-    const { error } = await supabase
-      .from("emergency_sessions")
-      .update({
-        status: targetStatus,
-        ended_at: new Date().toISOString(),
-        location_status: trackingState === "tracking" ? "stopped" : trackingState,
-        resolution_note: resolutionNote.trim() || null,
-      })
-      .eq("id", activeSession.id)
-      .eq("owner_id", userId)
-      .eq("status", "active");
+    const result = await runSosCloseSession({
+      sessionId: activeSession.id,
+      ownerId: userId,
+      targetStatus,
+      trackingState,
+      resolutionNote,
+      stopLocationWatch,
+      updateSessionRecord: async (patch) => {
+        const { error } = await supabase
+          .from("emergency_sessions")
+          .update(patch)
+          .eq("id", activeSession.id)
+          .eq("owner_id", userId)
+          .eq("status", "active");
+        return { error };
+      },
+    });
 
-    if (error) {
-      if (isAuthSessionError(error)) onAuthExpired();
-      else onErrorMessage(error.message);
+    if (!result.ok) {
+      if (result.authExpired) onAuthExpired();
+      else onErrorMessage(result.errorMessage);
     } else {
       activeIdRef.current = null;
       setResolutionNote("");
       setQueuedPoints([]);
-      onStatusMessage(
-        targetStatus === "resolved"
-          ? "Emergency session marked resolved. Confirm separately with your contacts that you are safe."
-          : "Emergency session cancelled.",
-      );
+      onStatusMessage(result.statusMessage);
       await onRefresh();
     }
     setBusy(false);
@@ -447,7 +449,7 @@ export function SosPanel({
         <div>
           <div className="eyebrow">Emergency control</div>
           <h2 id="sos-heading" style={{ margin: "6px 0 0" }}>
-            {activeSession ? "Active SOS session" : "SOS trigger"}
+            {activeSession ? "Active SOS session" : "Emergency SOS"}
           </h2>
         </div>
         <div className="row">
@@ -455,77 +457,79 @@ export function SosPanel({
             <span className={`dot ${isOnline ? "" : "red"}`} />
             {isOnline ? "Online" : "Offline"}
           </span>
+          <span className="pill amber">
+            <span className={`dot ${liveWhatsAppReady ? "" : "amber"}`} />
+            {!whatsappReadiness.checked
+              ? "Checking WhatsApp"
+              : liveWhatsAppReady
+                ? "Edge dispatch on"
+                : "WhatsApp unavailable"}
+          </span>
         </div>
       </div>
 
+      {!liveWhatsAppReady ? (
+        <div className="notice" role="status">
+          <strong>
+            {!whatsappReadiness.checked
+              ? "Checking Edge Function WhatsApp availability — SOS & GPS remain active"
+              : whatsappReadiness.reason === "provider_config_missing"
+                ? "WhatsApp provider config missing on Edge Function — SOS & GPS remain active"
+                : whatsappReadiness.reason === "verification_unavailable"
+                  ? "Edge Function WhatsApp readiness unverified — SOS & GPS remain active"
+                  : "WhatsApp dispatch disabled on Edge Function — SOS & GPS remain active"}
+          </strong>
+          <div style={{ fontSize: 12, marginTop: 4 }}>
+            Activating SOS creates a live emergency session, captures foreground GPS, and updates authorized Guardians, but trusted contacts will <strong>not</strong> receive WhatsApp messages automatically. Call 112 or contact trusted people directly.
+          </div>
+          {whatsappReadiness.checked && (
+            <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
+              Edge switch: {whatsappReadiness.dispatchSwitchEnabled ? "Enabled" : "Disabled"} · Provider config:{" "}
+              {whatsappReadiness.providerConfigPresent ? "Present" : "Missing"} · Dispatch: Blocked
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="notice" role="status">
+          <strong>Edge Function WhatsApp dispatch permitted (Meta approval unverified)</strong>
+          <div style={{ fontSize: 12, marginTop: 4 }}>
+            Activating SOS creates an emergency session, captures foreground GPS, and attempts WhatsApp template dispatch to{" "}
+            {optedInCount} opted-in contact(s). Environment configuration alone does not confirm Meta sender registration, template approval, or message delivery.
+          </div>
+          <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
+            Edge switch: Enabled · Provider config: Present · Dispatch: Permitted (Meta approval unverified)
+          </div>
+        </div>
+      )}
+
       {!activeSession ? (
         <div className="stack" style={{ alignItems: "center", textAlign: "center" }}>
-          <div className="subpanel stack-sm" style={{ width: "100%", textAlign: "left" }}>
-            <div className="row between">
-              <strong style={{ fontSize: 13 }}>Activation mode</strong>
-              <span className={`pill ${safeTestMode ? "amber" : "red"}`}>
-                {safeTestMode ? "Safe Test Mode" : "Live Emergency Mode"}
-              </span>
-            </div>
-            <div className="row">
-              <button
-                type="button"
-                className={`button sm ${safeTestMode ? "" : "secondary"}`}
-                onClick={() => {
-                  setSafeTestMode(true);
-                  setConfirmingStart(false);
-                }}
-              >
-                Safe Test Mode (Simulated)
-              </button>
-              <button
-                type="button"
-                className={`button sm ${!safeTestMode ? "danger" : "secondary"}`}
-                onClick={() => {
-                  setSafeTestMode(false);
-                  setConfirmingStart(false);
-                }}
-              >
-                Live Emergency Mode
-              </button>
-            </div>
-            <p className="muted" style={{ fontSize: 12, margin: 0 }}>
-              {safeTestMode
-                ? "Safe Test Mode tests session creation and GPS capture without sending real WhatsApp alerts."
-                : `Live Mode creates an active session and requests Meta WhatsApp alerts for ${optedInCount} opted-in contact(s) if configured.`}
-            </p>
-          </div>
-
           <button
             type="button"
-            className={`sos ${safeTestMode ? "test" : ""}`}
+            className="sos"
             disabled={busy}
             onClick={() => setConfirmingStart(true)}
-            aria-label={safeTestMode ? "Start safe test SOS" : "Start live emergency SOS"}
+            aria-label="Activate emergency SOS"
           >
-            {busy ? "..." : safeTestMode ? "TEST" : "SOS"}
+            {busy ? "..." : "SOS"}
           </button>
 
           {confirmingStart ? (
-            <div className={safeTestMode ? "notice" : "danger-box"} style={{ width: "100%", textAlign: "left" }}>
-              <strong>
-                {safeTestMode
-                  ? "Confirm Safe Test SOS?"
-                  : "Confirm LIVE Emergency SOS?"}
-              </strong>
+            <div className="danger-box" style={{ width: "100%", textAlign: "left" }}>
+              <strong>Confirm Emergency SOS Activation?</strong>
               <p style={{ margin: "6px 0 10px" }}>
-                {safeTestMode
-                  ? "This starts a simulated test session and logs simulated notifications without messaging anyone."
-                  : `This starts a real emergency session and attempts WhatsApp dispatch to ${optedInCount} opted-in contact(s).`}
+                {liveWhatsAppReady
+                  ? `This starts an active emergency session, captures foreground GPS when permitted, and attempts WhatsApp dispatch to ${optedInCount} opted-in contact(s). Meta sender/template approval and delivery are not guaranteed — call 112 in immediate danger.`
+                  : "This starts an active emergency session and captures foreground GPS when permitted. WhatsApp alerts are currently unavailable — trusted contacts will NOT be notified automatically; call 112 or contact them directly."}
               </p>
               <div className="row">
                 <button
                   type="button"
-                  className={`button sm ${safeTestMode ? "" : "danger"}`}
+                  className="button danger sm"
                   disabled={busy}
                   onClick={() => void activateSOS()}
                 >
-                  {busy ? "Activating..." : safeTestMode ? "Confirm Test SOS" : "Confirm Live SOS"}
+                  {busy ? "Activating..." : "Confirm Emergency SOS"}
                 </button>
                 <button
                   type="button"
@@ -539,7 +543,7 @@ export function SosPanel({
             </div>
           ) : (
             <p className="muted" style={{ fontSize: 13, maxWidth: 340, margin: 0 }}>
-              Two-step confirmation protects against accidental taps. Tap {safeTestMode ? "TEST" : "SOS"} to confirm.
+              Two-step confirmation prevents accidental taps. Tap SOS to review and confirm.
             </p>
           )}
         </div>
@@ -549,8 +553,8 @@ export function SosPanel({
             <div className="row between">
               <strong>
                 {activeSession.is_test_mode
-                  ? "SAFE TEST SESSION ACTIVE (NO LIVE ALERTS)"
-                  : "● LIVE EMERGENCY SESSION ACTIVE"}
+                  ? "HISTORICAL TEST SESSION ACTIVE (NO LIVE ALERTS)"
+                  : "● EMERGENCY SESSION ACTIVE"}
               </strong>
               <span className="mono">{activeSession.id.slice(0, 8)}</span>
             </div>
@@ -621,10 +625,10 @@ export function SosPanel({
             <button
               type="button"
               className="button secondary sm"
-              disabled={busy}
-              onClick={() => void dispatchNotifications(activeSession.id, activeSession.is_test_mode)}
+              disabled={busy || !liveWhatsAppReady || activeSession.is_test_mode}
+              onClick={() => void retryWhatsAppDispatch(activeSession.id)}
             >
-              {activeSession.is_test_mode ? "Re-run simulated alert" : "Retry WhatsApp dispatch"}
+              {liveWhatsAppReady ? "Retry WhatsApp dispatch" : "WhatsApp alerts unavailable"}
             </button>
           </div>
 
@@ -632,7 +636,9 @@ export function SosPanel({
             <strong style={{ fontSize: 13 }}>Notification status ({activeLogs.length})</strong>
             {activeLogs.length === 0 ? (
               <p className="muted" style={{ fontSize: 12, margin: 0 }}>
-                No notification log entries recorded for this session yet.
+                {liveWhatsAppReady
+                  ? "No notification log entries recorded for this session yet."
+                  : "No WhatsApp alerts were sent (WhatsApp alerts are currently unavailable)."}
               </p>
             ) : (
               activeLogs.map((log) => {
@@ -659,7 +665,7 @@ export function SosPanel({
               className="field"
               value={resolutionNote}
               onChange={(e) => setResolutionNote(e.target.value)}
-              placeholder="Reached safe place / Drill completed"
+              placeholder="Reached safe location"
               maxLength={500}
             />
             <div className="row">

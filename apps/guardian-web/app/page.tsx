@@ -10,7 +10,13 @@ import { EvidencePanel } from "../components/EvidencePanel";
 import { GuardianAccessPanel } from "../components/GuardianAccessPanel";
 import { SosPanel } from "../components/SosPanel";
 import { tryGetSupabaseBrowserClient } from "../lib/supabase";
-import { classifyLocationFreshness, isAuthSessionError } from "../lib/sos";
+import {
+  classifyLocationFreshness,
+  createInitialWhatsAppReadiness,
+  isAuthSessionError,
+  parseEdgeWhatsAppReadiness,
+  type WhatsAppReadinessState,
+} from "../lib/sos";
 import type {
   Contact,
   EmergencySession,
@@ -84,6 +90,15 @@ async function fetchDashboardSnapshot(client: SupabaseClient, uid: string) {
   ]);
 }
 
+async function fetchEdgeWhatsAppReadiness(client: SupabaseClient): Promise<WhatsAppReadinessState> {
+  try {
+    const { data, error } = await client.functions.invoke("notify-whatsapp", { method: "GET" });
+    return parseEdgeWhatsAppReadiness({ data, error });
+  } catch {
+    return parseEdgeWhatsAppReadiness({ data: null, error: { message: "Readiness check failed" } });
+  }
+}
+
 export default function GuardianPage() {
   const isClient = useSyncExternalStore(
     subscribeNoop,
@@ -117,6 +132,9 @@ export default function GuardianPage() {
 
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [whatsappReadiness, setWhatsappReadiness] = useState<WhatsAppReadinessState>(
+    createInitialWhatsAppReadiness,
+  );
 
   const clearSignedInState = useCallback(() => {
     setProfile(null);
@@ -130,6 +148,7 @@ export default function GuardianPage() {
     setIncomingInvitations([]);
     setSharedData([]);
     setAuditLogs([]);
+    setWhatsappReadiness(createInitialWhatsAppReadiness());
   }, []);
 
   const handleAuthExpired = useCallback(() => {
@@ -217,7 +236,11 @@ export default function GuardianPage() {
       return;
     }
 
-    const results = await fetchDashboardSnapshot(supabase, auth.session.user.id);
+    const [results, readinessState] = await Promise.all([
+      fetchDashboardSnapshot(supabase, auth.session.user.id),
+      fetchEdgeWhatsAppReadiness(supabase),
+    ]);
+    setWhatsappReadiness(readinessState);
     applyDashboardResults(results);
   }, [applyDashboardResults, clearSignedInState, supabase]);
 
@@ -242,8 +265,14 @@ export default function GuardianPage() {
         return;
       }
 
-      const results = await fetchDashboardSnapshot(supabase, auth.session.user.id);
-      if (active) applyDashboardResults(results);
+      const [results, readinessState] = await Promise.all([
+        fetchDashboardSnapshot(supabase, auth.session.user.id),
+        fetchEdgeWhatsAppReadiness(supabase),
+      ]);
+      if (active) {
+        setWhatsappReadiness(readinessState);
+        applyDashboardResults(results);
+      }
     });
 
     const { data } = supabase.auth.onAuthStateChange((_event, nextSession) => {
@@ -316,9 +345,29 @@ export default function GuardianPage() {
           Your safety, connected.
         </h1>
         <p className="muted" style={{ margin: 0 }}>
-          Manage trusted contacts, run safe SOS tests, record visible consent-based evidence, and control guardian access.
+          Manage trusted contacts, monitor emergency sessions, record consent-based evidence, and control guardian access.
         </p>
       </section>
+
+      <div className="notice" role="status" style={{ marginBottom: 18 }}>
+        <strong>
+          Operational status:{" "}
+          {!whatsappReadiness.checked
+            ? "Checking Edge Function WhatsApp availability — Emergency SOS & GPS tracking remain available"
+            : whatsappReadiness.dispatchPermitted
+              ? "Limited rollout configured — Emergency SOS active; Edge WhatsApp dispatch permitted (Meta approval unverified)"
+              : whatsappReadiness.reason === "provider_config_missing"
+                ? "Emergency SOS & GPS tracking active — WhatsApp provider config missing on Edge Function"
+                : whatsappReadiness.reason === "verification_unavailable"
+                  ? "Emergency SOS & GPS tracking active — Edge Function WhatsApp readiness unverified"
+                  : "Emergency SOS & GPS tracking active — WhatsApp alerts disabled on Edge Function"}
+        </strong>
+        <div style={{ fontSize: 12, marginTop: 4 }}>
+          {whatsappReadiness.checked && whatsappReadiness.dispatchPermitted
+            ? "Edge Function dispatch switch is enabled and provider credentials are present, but Meta sender status and WhatsApp template approval are not verified by environment variables. Browser GPS and MediaRecorder run only while this tab remains active and unlocked. For immediate danger in India, call 112 directly."
+            : "SOS sessions record your location and remain visible to authorized Guardians, while trusted contacts will not receive automated WhatsApp messages. Browser GPS and MediaRecorder work only while this tab stays active. For immediate danger in India, call 112 directly."}
+        </div>
+      </div>
 
       {message && (
         <div className="ok-box" role="status" aria-live="polite" style={{ marginBottom: 14 }}>
@@ -331,10 +380,6 @@ export default function GuardianPage() {
         </div>
       )}
 
-      <div className="notice" style={{ marginBottom: 18 }}>
-        Web dashboard limitation: browser GPS and MediaRecorder run only while this browser tab remains active and unlocked. Continuous background tracking belongs to the native iOS app.
-      </div>
-
       <nav className="tabs" aria-label="Dashboard sections">
         <button
           type="button"
@@ -342,7 +387,7 @@ export default function GuardianPage() {
           onClick={() => setTab("sos")}
         >
           SOS &amp; Contacts
-          {activeSession ? (activeSession.is_test_mode ? " (Test Active)" : " (LIVE)") : ""}
+          {activeSession ? (activeSession.is_test_mode ? " (Test Active)" : " (ACTIVE)") : ""}
         </button>
         <button
           type="button"
@@ -377,6 +422,7 @@ export default function GuardianPage() {
               activeSession={activeSession}
               contacts={contacts}
               notificationLogs={notificationLogs}
+              whatsappReadiness={whatsappReadiness}
               onRefresh={loadData}
               onAuthExpired={handleAuthExpired}
               onStatusMessage={setMessage}

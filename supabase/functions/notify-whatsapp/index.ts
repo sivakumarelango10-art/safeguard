@@ -3,6 +3,10 @@ import { logStructured, resolveCorrelationId } from "../_shared/ops.ts";
 import {
   buildCorsHeaders,
   buildWhatsAppTemplatePayload,
+  evaluateLiveDispatchGate,
+  evaluateWhatsAppReadiness,
+  hasRequiredMetaDispatchConfig,
+  isReadinessRequestBody,
   isRetryableHttpStatus,
   validateNotifyRequestBody,
 } from "./logic.ts";
@@ -29,7 +33,7 @@ function sleep(ms: number): Promise<void> {
 
 Deno.serve(async (req) => {
   const correlationId = resolveCorrelationId(req.headers);
-  const corsHeaders = buildCorsHeaders(req.headers.get("Origin"), Deno.env.get("APP_ORIGIN"));
+  const corsHeaders = buildCorsHeaders(req.headers.get("Origin"), Deno.env.get("APP_ORIGIN"), "GET, POST, OPTIONS");
   const json = (body: unknown, status = 200, extraHeaders: Record<string, string> = {}) =>
     new Response(JSON.stringify(body), {
       status,
@@ -42,7 +46,7 @@ Deno.serve(async (req) => {
     });
 
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
-  if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
+  if (req.method !== "GET" && req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
   const authorization = req.headers.get("Authorization");
   if (!authorization?.startsWith("Bearer ")) return json({ error: "Unauthorized" }, 401);
@@ -64,11 +68,33 @@ Deno.serve(async (req) => {
   const { data: authData, error: authError } = await userClient.auth.getUser(accessToken);
   if (authError || !authData.user) return json({ error: "Invalid or expired user session" }, 401);
 
+  const metaToken = Deno.env.get("META_WHATSAPP_ACCESS_TOKEN")?.trim() || null;
+  const phoneNumberId = Deno.env.get("META_WHATSAPP_PHONE_NUMBER_ID")?.trim() || null;
+  const graphVersion = Deno.env.get("META_GRAPH_API_VERSION")?.trim() || null;
+  const templateName = Deno.env.get("META_WHATSAPP_TEMPLATE_NAME")?.trim() || null;
+  const templateLanguage = Deno.env.get("META_WHATSAPP_TEMPLATE_LANGUAGE")?.trim() || "en";
+  const hasMetaCredentials = hasRequiredMetaDispatchConfig({
+    metaToken,
+    phoneNumberId,
+    graphVersion,
+    templateName,
+  });
+  const liveFlag = Deno.env.get("SAFEGUARD_LIVE_WHATSAPP_ENABLED");
+  const readiness = evaluateWhatsAppReadiness({ liveFlag, hasMetaCredentials });
+
+  if (req.method === "GET") {
+    return json({ correlationId, ...readiness }, 200, { "Cache-Control": "no-store" });
+  }
+
   let rawBody: unknown;
   try {
     rawBody = await req.json();
   } catch {
     return json({ error: "Invalid JSON body" }, 400);
+  }
+
+  if (isReadinessRequestBody(rawBody)) {
+    return json({ correlationId, ...readiness }, 200, { "Cache-Control": "no-store" });
   }
 
   const parsed = validateNotifyRequestBody(rawBody);
@@ -116,6 +142,21 @@ Deno.serve(async (req) => {
     }
   }
 
+  const gate = evaluateLiveDispatchGate({
+    isTestSession: Boolean(emergency.is_test_mode),
+    dryRun: parsed.dryRun,
+    liveFlag,
+    hasMetaCredentials,
+  });
+
+  if (gate.action === "reject") {
+    logStructured("notify-whatsapp", "warn", correlationId, "live_dispatch_disabled", {
+      sessionPrefix: emergency.id.slice(0, 8),
+      status: gate.status,
+    });
+    return json({ error: gate.error }, gate.status);
+  }
+
   const { data: contacts, error: contactsError } = await admin
     .from("trusted_contacts")
     .select("id,contact_name,phone_number")
@@ -126,8 +167,8 @@ Deno.serve(async (req) => {
   if (contactsError) return json({ error: "Could not load opted-in contacts" }, 500);
   if (!contacts?.length) {
     return json({
-      simulated: emergency.is_test_mode || parsed.dryRun,
-      mode: emergency.is_test_mode || parsed.dryRun ? "test" : "live",
+      simulated: gate.action === "simulate",
+      mode: gate.action === "simulate" ? "test" : "live",
       requested: 0,
       acceptedByProvider: 0,
       failed: 0,
@@ -137,7 +178,7 @@ Deno.serve(async (req) => {
   }
 
   // Safe test/dry-run mode MUST NEVER dispatch live WhatsApp messages.
-  if (emergency.is_test_mode || parsed.dryRun) {
+  if (gate.action === "simulate") {
     const rows = contacts.map((contact) => ({
       session_id: emergency.id,
       contact_id: contact.id,
@@ -174,22 +215,6 @@ Deno.serve(async (req) => {
     });
   }
 
-  const metaToken = Deno.env.get("META_WHATSAPP_ACCESS_TOKEN");
-  const phoneNumberId = Deno.env.get("META_WHATSAPP_PHONE_NUMBER_ID");
-  const graphVersion = Deno.env.get("META_GRAPH_API_VERSION");
-  const templateName = Deno.env.get("META_WHATSAPP_TEMPLATE_NAME");
-  const templateLanguage = Deno.env.get("META_WHATSAPP_TEMPLATE_LANGUAGE") ?? "en";
-
-  if (!metaToken || !phoneNumberId || !graphVersion || !templateName) {
-    return json(
-      {
-        error:
-          "WhatsApp provider is not configured. Live notifications remain disabled; SOS stays active — call 112 or contact trusted people directly.",
-      },
-      503,
-    );
-  }
-
   // Rate limit live dispatches: 60s per-session cooldown + hourly per-owner cap
   const cutoffIso = new Date(Date.now() - RATE_LIMIT_WINDOW_SECONDS * 1000).toISOString();
   const hourCutoffIso = new Date(Date.now() - 3600 * 1000).toISOString();
@@ -222,6 +247,22 @@ Deno.serve(async (req) => {
       { error: "Hourly live alert dispatch limit reached. Call 112 or contact trusted people directly." },
       429,
       { "Retry-After": "300" },
+    );
+  }
+
+  if (
+    gate.action !== "allow_live" ||
+    !metaToken ||
+    !phoneNumberId ||
+    !graphVersion ||
+    !templateName
+  ) {
+    return json(
+      {
+        error:
+          "WhatsApp provider is not configured. Live notifications remain disabled; SOS stays active — call 112 or contact trusted people directly.",
+      },
+      503,
     );
   }
 
