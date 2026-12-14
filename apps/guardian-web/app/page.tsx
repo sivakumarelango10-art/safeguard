@@ -9,6 +9,7 @@ import { ContactsPanel } from "../components/ContactsPanel";
 import { EvidencePanel } from "../components/EvidencePanel";
 import { GuardianAccessPanel } from "../components/GuardianAccessPanel";
 import { SosPanel } from "../components/SosPanel";
+import { APP_NAME, buildMapCoordinatesUrl } from "../lib/config";
 import { tryGetSupabaseBrowserClient } from "../lib/supabase";
 import {
   classifyLocationFreshness,
@@ -120,6 +121,8 @@ export default function GuardianPage() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authCallbackError, setAuthCallbackError] = useState<string | null>(null);
   const [tab, setTab] = useState<DashboardTab | null>(null);
+  const [showSystemDetails, setShowSystemDetails] = useState(false);
+  const [isRecordingActive, setIsRecordingActive] = useState(false);
 
   const [profile, setProfile] = useState<ProfileData | null>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
@@ -280,8 +283,8 @@ export default function GuardianPage() {
       setSession(auth.session);
       setUser(auth.session.user);
       setAuthChecked(true);
-
       setAuthCallbackError(null);
+
       const [results, readinessState] = await Promise.all([
         fetchDashboardSnapshot(supabase, auth.session.user.id),
         fetchEdgeWhatsAppReadiness(supabase),
@@ -304,7 +307,6 @@ export default function GuardianPage() {
       }
     });
 
-    // iOS standalone PWAs suspend background timers; re-check auth session cleanly when returning to foreground.
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void supabase.auth.getSession();
@@ -321,7 +323,7 @@ export default function GuardianPage() {
 
   if (configError) {
     return (
-      <main className="shell" style={{ maxWidth: 540, paddingTop: 70 }}>
+      <main className="shell" style={{ maxWidth: 480, paddingTop: 70 }}>
         <div className="danger-box">{configError}</div>
       </main>
     );
@@ -329,7 +331,7 @@ export default function GuardianPage() {
 
   if (!isClient || !authChecked || !supabase) {
     return (
-      <main className="shell" style={{ maxWidth: 540, paddingTop: 70 }}>
+      <main className="shell" style={{ maxWidth: 480, paddingTop: 70 }}>
         <div className="panel muted">Checking authentication session...</div>
       </main>
     );
@@ -352,20 +354,28 @@ export default function GuardianPage() {
   return (
     <main className="shell">
       <header className="topbar">
-        <div>
-          <div className="brand">SAFEGUARD</div>
-          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            GUARDIAN CONSOLE · {user.email ?? "Signed in"}
+        <div className="brand-lockup">
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" />
+              <circle cx="12" cy="11.5" r="2.2" fill="currentColor" />
+            </svg>
+          </span>
+          <div style={{ minWidth: 0 }}>
+            <div className="brand">{APP_NAME}</div>
+            <div className="muted" style={{ fontSize: 12 }}>
+              {user.email ?? "Signed in"}
+            </div>
           </div>
         </div>
         <div className="row">
-          {platform.isStandalone && (
-            <span className="pill">Home Screen mode</span>
+          {platform.isStandalone && <span className="pill">PWA</span>}
+          {isRecordingActive && (
+            <span className="pill red">
+              <span className="dot red" />
+              REC LIVE
+            </span>
           )}
-          <span className="pill green">
-            <span className="dot" />
-            Authenticated
-          </span>
           <button
             type="button"
             className="button secondary sm"
@@ -376,35 +386,46 @@ export default function GuardianPage() {
         </div>
       </header>
 
-      <section className="stack-sm" style={{ marginBottom: 20 }}>
-        <div className="eyebrow">Personal safety network</div>
-        <h1 style={{ fontSize: "clamp(28px, 5vw, 44px)", lineHeight: 1.08, margin: 0 }}>
-          Your safety, connected.
-        </h1>
-        <p className="muted" style={{ margin: 0 }}>
-          Manage trusted contacts, monitor emergency sessions, record consent-based evidence, and control guardian access.
-        </p>
-      </section>
-
-      <div className="notice" role="status" style={{ marginBottom: 18 }}>
-        <strong>
-          Operational status:{" "}
-          {!whatsappReadiness.checked
-            ? "Checking Edge Function WhatsApp availability — Emergency SOS & GPS tracking remain available"
-            : whatsappReadiness.dispatchPermitted
-              ? "Limited rollout configured — Emergency SOS active; Edge WhatsApp dispatch permitted (Meta approval unverified)"
-              : whatsappReadiness.reason === "provider_config_missing"
-                ? "Emergency SOS & GPS tracking active — WhatsApp provider config missing on Edge Function"
-                : whatsappReadiness.reason === "verification_unavailable"
-                  ? "Emergency SOS & GPS tracking active — Edge Function WhatsApp readiness unverified"
-                  : "Emergency SOS & GPS tracking active — WhatsApp alerts disabled on Edge Function"}
-        </strong>
-        <div style={{ fontSize: 12, marginTop: 4 }}>
-          {whatsappReadiness.checked && whatsappReadiness.dispatchPermitted
-            ? "Edge Function dispatch switch is enabled and provider credentials are present, but Meta sender status and WhatsApp template approval are not verified by environment variables. Browser GPS and MediaRecorder run only while this tab remains active and unlocked. For immediate danger in India, call 112 directly."
-            : "SOS sessions record your location and remain visible to authorized Guardians, while trusted contacts will not receive automated WhatsApp messages. Browser GPS and MediaRecorder work only while this tab stays active. For immediate danger in India, call 112 directly."}
+      <div className="status-bar">
+        <div className="row" style={{ gap: 7 }}>
+          <span className="pill green">
+            <span className="dot" />
+            SOS Ready
+          </span>
+          {activeSession && (
+            <span className="pill red">
+              <span className="dot red" />
+              {activeSession.is_test_mode ? "Test Active" : "SOS LIVE"}
+            </span>
+          )}
+          <span className="pill amber">
+            <span className={`dot ${whatsappReadiness.checked && whatsappReadiness.dispatchPermitted ? "" : "amber"}`} />
+            {!whatsappReadiness.checked
+              ? "Checking WhatsApp"
+              : whatsappReadiness.dispatchPermitted
+                ? "Edge dispatch on"
+                : "WhatsApp off"}
+          </span>
         </div>
+        <button
+          type="button"
+          className="button secondary sm"
+          onClick={() => setShowSystemDetails((prev) => !prev)}
+          aria-expanded={showSystemDetails}
+        >
+          {showSystemDetails ? "Hide details" : "System status"}
+        </button>
       </div>
+
+      {showSystemDetails && (
+        <div className="notice" role="status" style={{ marginBottom: 16 }}>
+          <strong>{whatsappReadiness.note}</strong>
+          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+            Edge switch: {whatsappReadiness.dispatchSwitchEnabled ? "Enabled" : "Disabled"} · Provider config:{" "}
+            {whatsappReadiness.providerConfigPresent ? "Present" : "Missing"} · Meta approval: Unverified by env · Foreground GPS &amp; recording run only while open and unlocked.
+          </div>
+        </div>
+      )}
 
       {message && (
         <div className="ok-box" role="status" aria-live="polite" style={{ marginBottom: 14 }}>
@@ -417,125 +438,142 @@ export default function GuardianPage() {
         </div>
       )}
 
-      <nav className="tabs" aria-label="Dashboard sections">
+      <nav className="nav-tabs" aria-label="Dashboard sections">
         <button
           type="button"
-          className={`tab ${activeTab === "sos" ? "active" : ""}`}
+          className={`nav-tab ${activeTab === "sos" ? "active" : ""}`}
           onClick={() => setTab("sos")}
         >
-          SOS &amp; Contacts
-          {activeSession ? (activeSession.is_test_mode ? " (Test Active)" : " (ACTIVE)") : ""}
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <circle cx="12" cy="12" r="3" fill="currentColor" />
+          </svg>
+          <span className="nav-tab-label">SOS</span>
+          {activeSession && <span className="dot red" aria-label="Active session" />}
         </button>
         <button
           type="button"
-          className={`tab ${activeTab === "evidence" ? "active" : ""}`}
+          className={`nav-tab ${activeTab === "evidence" ? "active" : ""}`}
           onClick={() => setTab("evidence")}
         >
-          Evidence ({evidenceFiles.length})
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" aria-hidden="true">
+            <rect x="3" y="6" width="13" height="12" rx="2.5" />
+            <path d="M16 10l5-3v10l-5-3z" />
+          </svg>
+          <span className="nav-tab-label">Evidence</span>
+          {evidenceFiles.length > 0 && <span className="badge-count">{evidenceFiles.length}</span>}
         </button>
         <button
           type="button"
-          className={`tab ${activeTab === "guardians" ? "active" : ""}`}
+          className={`nav-tab ${activeTab === "guardians" ? "active" : ""}`}
           onClick={() => setTab("guardians")}
         >
-          Guardian Access
-          {incomingInvitations.length > 0 ? ` (${incomingInvitations.length} invite)` : ""}
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" aria-hidden="true">
+            <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" />
+          </svg>
+          <span className="nav-tab-label">Guardians</span>
+          {incomingInvitations.length > 0 && (
+            <span className="badge-count">{incomingInvitations.length}</span>
+          )}
         </button>
         <button
           type="button"
-          className={`tab ${activeTab === "account" ? "active" : ""}`}
+          className={`nav-tab ${activeTab === "account" ? "active" : ""}`}
           onClick={() => setTab("account")}
         >
-          Account &amp; Privacy
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" aria-hidden="true">
+            <circle cx="12" cy="8" r="4" />
+            <path d="M4 20c1.8-3.5 5-5 8-5s6.2 1.5 8 5" />
+          </svg>
+          <span className="nav-tab-label">Privacy</span>
         </button>
       </nav>
 
-      {activeTab === "sos" && (
-        <>
-          <div className="grid">
-            <SosPanel
-              supabase={supabase}
-              userId={user.id}
-              activeSession={activeSession}
-              contacts={contacts}
-              notificationLogs={notificationLogs}
-              whatsappReadiness={whatsappReadiness}
-              platform={platform}
-              onRefresh={loadData}
-              onAuthExpired={handleAuthExpired}
-              onStatusMessage={setMessage}
-              onErrorMessage={setError}
-            />
-            <ContactsPanel
-              supabase={supabase}
-              userId={user.id}
-              contacts={contacts}
-              onRefresh={loadData}
-              onAuthExpired={handleAuthExpired}
-              onStatusMessage={setMessage}
-              onErrorMessage={setError}
-            />
-          </div>
+      {/* Keep SosPanel and EvidencePanel mounted while hidden so active GPS watchPosition & MediaRecorder never unmount on tab switches. */}
+      <div className="tab-pane" hidden={activeTab !== "sos"} key={activeTab === "sos" ? "sos-active" : "sos-bg"}>
+        <div className="grid">
+          <SosPanel
+            supabase={supabase}
+            userId={user.id}
+            activeSession={activeSession}
+            contacts={contacts}
+            notificationLogs={notificationLogs}
+            whatsappReadiness={whatsappReadiness}
+            platform={platform}
+            onRefresh={loadData}
+            onAuthExpired={handleAuthExpired}
+            onStatusMessage={setMessage}
+            onErrorMessage={setError}
+          />
+          <ContactsPanel
+            supabase={supabase}
+            userId={user.id}
+            contacts={contacts}
+            onRefresh={loadData}
+            onAuthExpired={handleAuthExpired}
+            onStatusMessage={setMessage}
+            onErrorMessage={setError}
+          />
+        </div>
 
-          <section className="panel stack" style={{ marginTop: 18 }}>
-            <div className="row between">
-              <div>
-                <div className="eyebrow">Activity</div>
-                <h2 style={{ margin: "6px 0 0" }}>Recent emergency sessions</h2>
-              </div>
-              <button type="button" className="button secondary sm" onClick={() => void loadData()}>
-                Refresh
-              </button>
+        <section className="panel stack" style={{ marginTop: 16 }}>
+          <div className="row between">
+            <div>
+              <div className="eyebrow">Activity</div>
+              <h2 style={{ margin: "4px 0 0", fontSize: 18 }}>Recent emergency sessions</h2>
             </div>
-            {sessions.length === 0 ? (
-              <p className="muted" style={{ margin: 0 }}>
-                No emergency sessions recorded yet.
-              </p>
-            ) : (
-              sessions.map((item) => {
-                const freshness = classifyLocationFreshness(item.last_location_at);
-                return (
-                  <div className="contact" key={item.id}>
-                    <div>
-                      <div className="row">
-                        <strong>{item.status.toUpperCase()}</strong>
-                        {item.is_test_mode && <span className="pill amber">TEST MODE</span>}
-                        <span className="pill" style={{ padding: "2px 8px", fontSize: 11 }}>
-                          {item.location_status.replace("_", " ")}
-                        </span>
-                      </div>
-                      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                        Started {new Date(item.started_at).toLocaleString()}
-                        {item.ended_at ? ` · Ended ${new Date(item.ended_at).toLocaleString()}` : ""}
-                      </div>
-                      {item.resolution_note && (
-                        <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                          Note: {item.resolution_note}
-                        </div>
-                      )}
-                      {item.last_latitude !== null && item.last_longitude !== null && (
-                        <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                          {freshness.label} ·{" "}
-                          <a
-                            target="_blank"
-                            rel="noreferrer"
-                            href={`https://maps.google.com/?q=${item.last_latitude},${item.last_longitude}`}
-                          >
-                            Open last location ↗
-                          </a>
-                        </div>
-                      )}
+            <button type="button" className="button secondary sm" onClick={() => void loadData()}>
+              Refresh
+            </button>
+          </div>
+          {sessions.length === 0 ? (
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+              No emergency sessions recorded yet.
+            </p>
+          ) : (
+            sessions.map((item) => {
+              const freshness = classifyLocationFreshness(item.last_location_at);
+              return (
+                <div className="contact" key={item.id}>
+                  <div>
+                    <div className="row">
+                      <strong>{item.status.toUpperCase()}</strong>
+                      {item.is_test_mode && <span className="pill amber">TEST MODE</span>}
+                      <span className="pill" style={{ padding: "2px 8px", fontSize: 11 }}>
+                        {item.location_status.replace("_", " ")}
+                      </span>
                     </div>
-                    <span className="pill mono">{item.id.slice(0, 8)}</span>
+                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                      Started {new Date(item.started_at).toLocaleString()}
+                      {item.ended_at ? ` · Ended ${new Date(item.ended_at).toLocaleString()}` : ""}
+                    </div>
+                    {item.resolution_note && (
+                      <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                        Note: {item.resolution_note}
+                      </div>
+                    )}
+                    {item.last_latitude !== null && item.last_longitude !== null && (
+                      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                        {freshness.label} ·{" "}
+                        <a
+                          target="_blank"
+                          rel="noreferrer"
+                          href={buildMapCoordinatesUrl(item.last_latitude, item.last_longitude)}
+                        >
+                          Open location ↗
+                        </a>
+                      </div>
+                    )}
                   </div>
-                );
-              })
-            )}
-          </section>
-        </>
-      )}
+                  <span className="pill mono">{item.id.slice(0, 8)}</span>
+                </div>
+              );
+            })
+          )}
+        </section>
+      </div>
 
-      {activeTab === "evidence" && (
+      <div className="tab-pane" hidden={activeTab !== "evidence"}>
         <EvidencePanel
           supabase={supabase}
           userId={user.id}
@@ -546,10 +584,11 @@ export default function GuardianPage() {
           onAuthExpired={handleAuthExpired}
           onStatusMessage={setMessage}
           onErrorMessage={setError}
+          onRecordingStateChange={setIsRecordingActive}
         />
-      )}
+      </div>
 
-      {activeTab === "guardians" && (
+      <div className="tab-pane" hidden={activeTab !== "guardians"}>
         <GuardianAccessPanel
           supabase={supabase}
           userId={user.id}
@@ -564,9 +603,9 @@ export default function GuardianPage() {
           onStatusMessage={setMessage}
           onErrorMessage={setError}
         />
-      )}
+      </div>
 
-      {activeTab === "account" && (
+      <div className="tab-pane" hidden={activeTab !== "account"}>
         <AccountPanel
           supabase={supabase}
           userId={user.id}
@@ -579,19 +618,18 @@ export default function GuardianPage() {
           onStatusMessage={setMessage}
           onErrorMessage={setError}
         />
-      )}
+      </div>
 
       {!platform.isStandalone && platform.isIOSSafari && (
-        <div className="subpanel" style={{ fontSize: 12, marginTop: 18 }}>
-          <strong>Install on iPhone Home Screen:</strong> Tap <strong>Share</strong> in Safari and choose{" "}
-          <strong>Add to Home Screen</strong>. Sign in again inside the Home Screen app using your verification code or callback link (Apple isolates Safari storage from Home Screen PWAs).
+        <div className="subpanel" style={{ fontSize: 12, marginTop: 16 }}>
+          <strong>Install on iPhone:</strong> Tap <strong>Share</strong> → <strong>Add to Home Screen</strong>. Sign in again inside the Home Screen icon using your verification code or callback link.
         </div>
       )}
 
-      <footer className="muted" style={{ fontSize: 12, marginTop: 26, lineHeight: 1.6 }}>
-        SAFEGUARD is a personal-safety aid, not a replacement for emergency services (dial 112 in India). Browser and Home Screen PWA geolocation runs strictly in the foreground while open and unlocked. Verify notification delivery independently, configure retention policies, and complete physical iPhone testing before relying on this system.{" "}
-        <Link href="/privacy" style={{ color: "#d4d4d8" }}>Privacy Draft</Link> ·{" "}
-        <Link href="/terms" style={{ color: "#d4d4d8" }}>Terms Draft</Link>
+      <footer className="muted" style={{ fontSize: 12, marginTop: 22, lineHeight: 1.6 }}>
+        Personal safety tool, not emergency dispatch. Foreground-only web GPS stops if locked or backgrounded.{" "}
+        <Link href="/privacy" style={{ color: "#e2e8f0" }}>Privacy Draft</Link> ·{" "}
+        <Link href="/terms" style={{ color: "#e2e8f0" }}>Terms Draft</Link>
       </footer>
     </main>
   );

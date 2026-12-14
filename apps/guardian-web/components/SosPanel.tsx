@@ -3,6 +3,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  EMERGENCY_CALL_HREF,
+  EMERGENCY_CALL_LABEL,
+  LOCATION_POLL_TICK_MS,
+  buildMapCoordinatesUrl,
+} from "../lib/config";
+import {
   classifyLocationFreshness,
   enqueuePendingLocationPoint,
   extractEdgeFunctionError,
@@ -45,6 +51,7 @@ export function SosPanel({
   onErrorMessage,
 }: SosPanelProps) {
   const [confirmingStart, setConfirmingStart] = useState(false);
+  const [confirmingClose, setConfirmingClose] = useState<"resolved" | "cancelled" | null>(null);
   const [busy, setBusy] = useState(false);
   const [checkingGeo, setCheckingGeo] = useState(false);
   const [resolutionNote, setResolutionNote] = useState("");
@@ -86,7 +93,7 @@ export function SosPanel({
 
   useEffect(() => {
     if (!activeSession) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 5000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), LOCATION_POLL_TICK_MS);
     return () => window.clearInterval(timer);
   }, [activeSession]);
 
@@ -131,30 +138,50 @@ export function SosPanel({
   }, [stopLocationWatch]);
 
   const flushQueuedPoints = useCallback(async () => {
-    if (!isOnline || queueRef.current.length === 0) return;
-    const batch = [...queueRef.current];
-    const { error } = await supabase.from("location_points").insert(batch);
-    if (!error) {
-      const latest = batch[batch.length - 1];
-      await supabase
-        .from("emergency_sessions")
-        .update({
-          last_latitude: latest.latitude,
-          last_longitude: latest.longitude,
-          last_accuracy_m: latest.accuracy_m,
-          location_status: "tracking",
-        })
-        .eq("id", latest.session_id)
-        .eq("owner_id", userId)
-        .eq("status", "active");
-      setQueuedPoints([]);
-      onStatusMessage(`Synced ${batch.length} buffered GPS point(s) after reconnect.`);
-      await onRefresh();
+    if (!activeSession || activeSession.status !== "active" || !isOnline || queueRef.current.length === 0) {
+      return;
     }
-  }, [isOnline, onRefresh, onStatusMessage, supabase, userId]);
+    const batch = queueRef.current.filter((pt) => pt.session_id === activeSession.id);
+    if (batch.length === 0) {
+      setQueuedPoints([]);
+      return;
+    }
+
+    const { error } = await supabase.from("location_points").insert(batch);
+    if (error) {
+      if (isAuthSessionError(error)) {
+        stopLocationWatch();
+        onAuthExpired();
+      }
+      return;
+    }
+
+    const latest = batch[batch.length - 1];
+    const { error: updateErr } = await supabase
+      .from("emergency_sessions")
+      .update({
+        last_latitude: latest.latitude,
+        last_longitude: latest.longitude,
+        last_accuracy_m: latest.accuracy_m,
+        location_status: "tracking",
+      })
+      .eq("id", latest.session_id)
+      .eq("owner_id", userId)
+      .eq("status", "active");
+
+    if (updateErr && isAuthSessionError(updateErr)) {
+      stopLocationWatch();
+      onAuthExpired();
+      return;
+    }
+
+    setQueuedPoints([]);
+    onStatusMessage(`Synced ${batch.length} buffered GPS point(s) after reconnect.`);
+    await onRefresh();
+  }, [activeSession, isOnline, onAuthExpired, onRefresh, onStatusMessage, stopLocationWatch, supabase, userId]);
 
   useEffect(() => {
-    if (isOnline && queuedPoints.length > 0 && activeSession) {
+    if (isOnline && queuedPoints.length > 0 && activeSession?.status === "active") {
       void flushQueuedPoints();
     }
   }, [activeSession, flushQueuedPoints, isOnline, queuedPoints.length]);
@@ -225,7 +252,10 @@ export function SosPanel({
                 ? "unavailable"
                 : "error";
           setTrackingStateForSession(sessionId, mapped);
-          if (mapped === "permission_denied") setGeoPermission("denied");
+          if (mapped === "permission_denied") {
+            setGeoPermission("denied");
+            stopLocationWatch();
+          }
 
           await supabase
             .from("emergency_sessions")
@@ -266,7 +296,7 @@ export function SosPanel({
         return;
       }
       onErrorMessage(
-        `SOS session remains active, but WhatsApp dispatch was not completed: ${parsedError.message}. Call 112 or contact trusted people directly.`,
+        `SOS session remains active, but WhatsApp dispatch was not completed: ${parsedError.message}. Call emergency services or contact trusted people directly.`,
       );
     } else {
       onStatusMessage(
@@ -307,6 +337,7 @@ export function SosPanel({
                 maximumAge: 0,
               });
             });
+            setGeoPermission("granted");
             return {
               ok: true,
               latitude: position.coords.latitude,
@@ -423,7 +454,7 @@ export function SosPanel({
         ? `±${Math.round(position.coords.accuracy)}m`
         : "accuracy unknown";
       onStatusMessage(
-        `Foreground location permission granted (${acc}). No SOS session was started; updates stop if the screen locks or this app is backgrounded.`,
+        `Foreground location permission granted (${acc}). No SOS session started; updates stop when locked or backgrounded.`,
       );
     } catch (geoErr) {
       const errObj = geoErr as GeolocationPositionError | undefined;
@@ -431,26 +462,21 @@ export function SosPanel({
         setGeoPermission("denied");
         onErrorMessage(
           platform.isIOS
-            ? "Location permission denied. In iPhone Settings -> Privacy & Security -> Location Services -> Safari Websites, set to While Using, or remove and re-add the Home Screen icon. SOS activation still works without GPS."
-            : "Location permission denied in browser settings. SOS activation still works without GPS.",
+            ? "Location permission denied. Enable in iPhone Settings → Privacy & Security → Location Services → Safari Websites. SOS still works without GPS."
+            : "Location permission denied in browser settings. SOS still works without GPS.",
         );
       } else if (errObj?.code === 2) {
-        onErrorMessage("Location currently unavailable from device GPS. SOS activation remains available.");
+        onErrorMessage("Location currently unavailable from device GPS. SOS remains available.");
       } else {
-        onErrorMessage("Location request timed out. Move near an open sky or retry before starting SOS.");
+        onErrorMessage("Location request timed out. Retry near open sky or start SOS directly.");
       }
     } finally {
       setCheckingGeo(false);
     }
   }
 
-  async function closeSession(targetStatus: "resolved" | "cancelled") {
+  async function confirmCloseSession(targetStatus: "resolved" | "cancelled") {
     if (!activeSession || busy) return;
-    const promptText =
-      targetStatus === "resolved"
-        ? "Mark this emergency session as resolved (I am safe)?"
-        : "Cancel this emergency session?";
-    if (!window.confirm(promptText)) return;
 
     setBusy(true);
     onErrorMessage("");
@@ -479,6 +505,7 @@ export function SosPanel({
       else onErrorMessage(result.errorMessage);
     } else {
       activeIdRef.current = null;
+      setConfirmingClose(null);
       setResolutionNote("");
       setQueuedPoints([]);
       onStatusMessage(result.statusMessage);
@@ -498,95 +525,58 @@ export function SosPanel({
       <div className="row between">
         <div>
           <div className="eyebrow">Emergency control</div>
-          <h2 id="sos-heading" style={{ margin: "6px 0 0" }}>
+          <h2 id="sos-heading" style={{ margin: "4px 0 0", fontSize: 20 }}>
             {activeSession ? "Active SOS session" : "Emergency SOS"}
           </h2>
         </div>
-        <div className="row">
-          <span className={`pill ${isOnline ? "green" : "red"}`}>
-            <span className={`dot ${isOnline ? "" : "red"}`} />
-            {isOnline ? "Online" : "Offline"}
-          </span>
-          <span className="pill amber">
-            <span className={`dot ${liveWhatsAppReady ? "" : "amber"}`} />
-            {!whatsappReadiness.checked
-              ? "Checking WhatsApp"
-              : liveWhatsAppReady
-                ? "Edge dispatch on"
-                : "WhatsApp unavailable"}
-          </span>
-        </div>
+        <span className={`pill ${liveWhatsAppReady ? "amber" : "amber"}`}>
+          <span className={`dot ${liveWhatsAppReady ? "" : "amber"}`} />
+          {!whatsappReadiness.checked
+            ? "Checking WhatsApp"
+            : liveWhatsAppReady
+              ? "Edge dispatch on"
+              : "WhatsApp off"}
+        </span>
       </div>
 
-      {!liveWhatsAppReady ? (
-        <div className="notice" role="status">
-          <strong>
-            {!whatsappReadiness.checked
-              ? "Checking Edge Function WhatsApp availability — SOS & GPS remain active"
-              : whatsappReadiness.reason === "provider_config_missing"
-                ? "WhatsApp provider config missing on Edge Function — SOS & GPS remain active"
-                : whatsappReadiness.reason === "verification_unavailable"
-                  ? "Edge Function WhatsApp readiness unverified — SOS & GPS remain active"
-                  : "WhatsApp dispatch disabled on Edge Function — SOS & GPS remain active"}
-          </strong>
-          <div style={{ fontSize: 12, marginTop: 4 }}>
-            Activating SOS creates a live emergency session, captures foreground GPS, and updates authorized Guardians, but trusted contacts will <strong>not</strong> receive WhatsApp messages automatically. Call 112 or contact trusted people directly.
-          </div>
-          {whatsappReadiness.checked && (
-            <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
-              Edge switch: {whatsappReadiness.dispatchSwitchEnabled ? "Enabled" : "Disabled"} · Provider config:{" "}
-              {whatsappReadiness.providerConfigPresent ? "Present" : "Missing"} · Dispatch: Blocked
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="notice" role="status">
-          <strong>Edge Function WhatsApp dispatch permitted (Meta approval unverified)</strong>
-          <div style={{ fontSize: 12, marginTop: 4 }}>
-            Activating SOS creates an emergency session, captures foreground GPS, and attempts WhatsApp template dispatch to{" "}
-            {optedInCount} opted-in contact(s). Environment configuration alone does not confirm Meta sender registration, template approval, or message delivery.
-          </div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
-            Edge switch: Enabled · Provider config: Present · Dispatch: Permitted (Meta approval unverified)
-          </div>
-        </div>
-      )}
-
       {!activeSession ? (
-        <div className="stack" style={{ alignItems: "center", textAlign: "center" }}>
-          <button
-            type="button"
-            className="sos"
-            disabled={busy}
-            onClick={() => setConfirmingStart(true)}
-            aria-label="Activate emergency SOS"
-          >
-            {busy ? "..." : "SOS"}
-          </button>
+        <div className="stack" style={{ alignItems: "center", textAlign: "center", paddingTop: 4 }}>
+          <div className="sos-stage">
+            <span className="sos-ring-pulse" aria-hidden="true" />
+            <button
+              type="button"
+              className="sos"
+              disabled={busy}
+              onClick={() => setConfirmingStart(true)}
+              aria-label="Activate emergency SOS"
+            >
+              {busy ? "..." : "SOS"}
+            </button>
+          </div>
 
           {confirmingStart ? (
-            <div className="danger-box" style={{ width: "100%", textAlign: "left" }}>
+            <div className="danger-box confirm-drawer">
               <strong>Confirm Emergency SOS Activation?</strong>
-              <p style={{ margin: "6px 0 10px" }}>
+              <p style={{ margin: "6px 0 8px", fontSize: 13 }}>
                 {liveWhatsAppReady
-                  ? `This starts an active emergency session, captures foreground GPS when permitted, and attempts WhatsApp dispatch to ${optedInCount} opted-in contact(s). Meta sender/template approval and delivery are not guaranteed — call 112 in immediate danger.`
-                  : "This starts an active emergency session and captures foreground GPS when permitted. WhatsApp alerts are currently unavailable — trusted contacts will NOT be notified automatically; call 112 or contact them directly."}
+                  ? `Starts an active emergency session, captures foreground GPS, and attempts WhatsApp dispatch to ${optedInCount} opted-in contact(s) (Meta approval & delivery unverified).`
+                  : "Starts an active emergency session and captures foreground GPS. Trusted contacts will NOT receive automated WhatsApp alerts — call emergency services or contact them directly."}
               </p>
-              <p className="muted" style={{ fontSize: 12, margin: "0 0 10px" }}>
-                Foreground GPS limit: keep Safari or the Home Screen app open and your iPhone unlocked for ongoing coordinates.
+              <p className="muted" style={{ fontSize: 11, margin: "0 0 10px" }}>
+                Foreground limit: keep app open and unlocked for ongoing GPS.
               </p>
               <div className="row">
                 <button
                   type="button"
-                  className="button danger sm"
+                  className="button danger full"
                   disabled={busy}
                   onClick={() => void activateSOS()}
                 >
-                  {busy ? "Activating..." : "Confirm Emergency SOS"}
+                  {busy ? "Activating SOS..." : "Confirm Emergency SOS"}
                 </button>
                 <button
                   type="button"
-                  className="button secondary sm"
+                  className="button secondary full"
                   disabled={busy}
                   onClick={() => setConfirmingStart(false)}
                 >
@@ -596,12 +586,9 @@ export function SosPanel({
             </div>
           ) : (
             <div className="stack-sm" style={{ alignItems: "center", width: "100%" }}>
-              <p className="muted" style={{ fontSize: 13, maxWidth: 340, margin: 0 }}>
-                Two-step confirmation prevents accidental taps. Tap SOS to review and confirm.
-              </p>
               <div className="row" style={{ justifyContent: "center" }}>
-                <span className="pill">
-                  GPS permission: {geoPermission}
+                <span className={`pill ${geoPermission === "granted" ? "green" : geoPermission === "denied" ? "red" : ""}`}>
+                  GPS: {geoPermission}
                 </span>
                 {geoPermission !== "granted" && geoPermission !== "unavailable" && (
                   <button
@@ -610,22 +597,24 @@ export function SosPanel({
                     disabled={busy || checkingGeo}
                     onClick={() => void testLocationPermission()}
                   >
-                    {checkingGeo ? "Requesting GPS..." : "Allow / test GPS permission"}
+                    {checkingGeo ? "Requesting..." : "Allow GPS"}
                   </button>
                 )}
               </div>
               {geoPermission === "denied" && (
-                <p className="error" style={{ fontSize: 12, maxWidth: 380, margin: 0 }}>
-                  GPS permission is denied. SOS can still start without coordinates; enable Location Services in iPhone Settings to share GPS.
+                <p className="error" style={{ fontSize: 12, margin: 0 }}>
+                  GPS denied. SOS still works without location; enable Location Services in iPhone Settings to share coordinates.
                 </p>
               )}
               {!platform.isSecureContext && (
-                <p className="error" style={{ fontSize: 12, maxWidth: 380, margin: 0 }}>
-                  HTTPS is required on iPhone for geolocation and recording permissions.
+                <p className="error" style={{ fontSize: 12, margin: 0 }}>
+                  HTTPS is required on iPhone for location and recording permissions.
                 </p>
               )}
-              <p className="muted" style={{ fontSize: 11, maxWidth: 380, margin: 0 }}>
-                Browser / Home Screen GPS runs in foreground only and pauses when locked or switched away.
+              <p className="muted" style={{ fontSize: 12, margin: 0, maxWidth: 340 }}>
+                {liveWhatsAppReady
+                  ? `Edge dispatch permitted (Meta approval unverified) · Foreground GPS only.`
+                  : "WhatsApp alerts off · Foreground GPS & Guardian sharing stay active."}
               </p>
             </div>
           )}
@@ -636,19 +625,19 @@ export function SosPanel({
             <div className="row between">
               <strong>
                 {activeSession.is_test_mode
-                  ? "HISTORICAL TEST SESSION ACTIVE (NO LIVE ALERTS)"
-                  : "● EMERGENCY SESSION ACTIVE"}
+                  ? "HISTORICAL TEST SESSION ACTIVE"
+                  : "● EMERGENCY SESSION LIVE"}
               </strong>
               <span className="mono">{activeSession.id.slice(0, 8)}</span>
             </div>
             <div style={{ fontSize: 12, marginTop: 4 }}>
-              Started: {new Date(activeSession.started_at).toLocaleString()}
+              Started {new Date(activeSession.started_at).toLocaleString()}
             </div>
           </div>
 
           <div className="status-grid">
             <div className="subpanel stack-sm">
-              <span className="label" style={{ margin: 0 }}>Location freshness</span>
+              <span className="label" style={{ margin: 0 }}>GPS freshness</span>
               <span
                 className={`pill ${
                   freshness.state === "fresh"
@@ -666,7 +655,7 @@ export function SosPanel({
             </div>
 
             <div className="subpanel stack-sm">
-              <span className="label" style={{ margin: 0 }}>Coordinates &amp; network</span>
+              <span className="label" style={{ margin: 0 }}>Coordinates &amp; sync</span>
               {activeSession.last_latitude !== null && activeSession.last_longitude !== null ? (
                 <>
                   <span className="mono">
@@ -680,9 +669,9 @@ export function SosPanel({
                     rel="noreferrer"
                     className="muted"
                     style={{ fontSize: 12 }}
-                    href={`https://maps.google.com/?q=${activeSession.last_latitude},${activeSession.last_longitude}`}
+                    href={buildMapCoordinatesUrl(activeSession.last_latitude, activeSession.last_longitude)}
                   >
-                    Open last coordinates in Maps ↗
+                    Open in Maps ↗
                   </a>
                 </>
               ) : (
@@ -697,7 +686,7 @@ export function SosPanel({
           </div>
 
           <div className="notice" style={{ fontSize: 12 }}>
-            <strong>Foreground-only browser GPS:</strong> Keep Safari or this Home Screen app open with the screen unlocked to stream location updates. iOS suspends web geolocation updates when you lock the screen, switch apps, or close the app; reliable background tracking is not supported in browser/PWA mode.
+            Keep this window open and unlocked for foreground GPS updates. Closing, switching apps, or locking iPhone suspends web tracking.
           </div>
 
           <div className="row">
@@ -715,7 +704,7 @@ export function SosPanel({
               disabled={busy || !liveWhatsAppReady || activeSession.is_test_mode}
               onClick={() => void retryWhatsAppDispatch(activeSession.id)}
             >
-              {liveWhatsAppReady ? "Retry WhatsApp dispatch" : "WhatsApp alerts unavailable"}
+              {liveWhatsAppReady ? "Retry WhatsApp" : "WhatsApp off"}
             </button>
           </div>
 
@@ -724,8 +713,8 @@ export function SosPanel({
             {activeLogs.length === 0 ? (
               <p className="muted" style={{ fontSize: 12, margin: 0 }}>
                 {liveWhatsAppReady
-                  ? "No notification log entries recorded for this session yet."
-                  : "No WhatsApp alerts were sent (WhatsApp alerts are currently unavailable)."}
+                  ? "No notification logs recorded for this session yet."
+                  : "No WhatsApp alerts dispatched (WhatsApp alerts are currently unavailable)."}
               </p>
             ) : (
               activeLogs.map((log) => {
@@ -755,34 +744,63 @@ export function SosPanel({
               placeholder="Reached safe location"
               maxLength={500}
             />
-            <div className="row">
-              <button
-                type="button"
-                className="button sm"
-                disabled={busy}
-                onClick={() => void closeSession("resolved")}
-              >
-                I am safe — Resolve
-              </button>
-              <button
-                type="button"
-                className="button danger sm"
-                disabled={busy}
-                onClick={() => void closeSession("cancelled")}
-              >
-                Cancel false alarm
-              </button>
-            </div>
+
+            {confirmingClose ? (
+              <div className="danger-box confirm-drawer stack-sm">
+                <strong>
+                  {confirmingClose === "resolved"
+                    ? "Confirm resolving session (I am safe)?"
+                    : "Confirm cancelling false alarm?"}
+                </strong>
+                <div className="row">
+                  <button
+                    type="button"
+                    className={`button sm ${confirmingClose === "cancelled" ? "danger" : ""}`}
+                    disabled={busy}
+                    onClick={() => void confirmCloseSession(confirmingClose)}
+                  >
+                    {busy ? "Closing..." : confirmingClose === "resolved" ? "Yes, I am safe" : "Yes, cancel alarm"}
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary sm"
+                    disabled={busy}
+                    onClick={() => setConfirmingClose(null)}
+                  >
+                    Keep active
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="row">
+                <button
+                  type="button"
+                  className="button sm"
+                  disabled={busy}
+                  onClick={() => setConfirmingClose("resolved")}
+                >
+                  I am safe — Resolve
+                </button>
+                <button
+                  type="button"
+                  className="button danger sm"
+                  disabled={busy}
+                  onClick={() => setConfirmingClose("cancelled")}
+                >
+                  Cancel false alarm
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
 
       <a
-        href="tel:112"
+        href={EMERGENCY_CALL_HREF}
         className="button secondary full"
-        style={{ textDecoration: "none", textAlign: "center" }}
+        style={{ textDecoration: "none" }}
       >
-        Call India&apos;s emergency number 112
+        {EMERGENCY_CALL_LABEL}
       </a>
     </section>
   );

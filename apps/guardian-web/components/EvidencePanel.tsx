@@ -3,6 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  EVIDENCE_RETENTION_DAYS,
+  MAX_EVIDENCE_BYTES,
+  SIGNED_EVIDENCE_TTL_SECONDS,
+} from "../lib/config";
+import {
   buildEvidenceStoragePath,
   computeBlobSha256Hex,
   formatDurationSeconds,
@@ -12,8 +17,6 @@ import {
 } from "../lib/evidence";
 import { isAuthSessionError } from "../lib/sos";
 import type { EmergencySession, EvidenceFile, RetentionHealth } from "../lib/types";
-
-const MAX_EVIDENCE_BYTES = 50 * 1024 * 1024;
 
 interface EvidencePanelProps {
   supabase: SupabaseClient;
@@ -25,6 +28,7 @@ interface EvidencePanelProps {
   onAuthExpired: () => void;
   onStatusMessage: (msg: string) => void;
   onErrorMessage: (err: string) => void;
+  onRecordingStateChange?: (recording: boolean) => void;
 }
 
 export function EvidencePanel({
@@ -37,6 +41,7 @@ export function EvidencePanel({
   onAuthExpired,
   onStatusMessage,
   onErrorMessage,
+  onRecordingStateChange,
 }: EvidencePanelProps) {
   const [mediaType, setMediaType] = useState<"audio" | "video">("audio");
   const [retentionDays, setRetentionDays] = useState<EvidenceRetentionDays>(30);
@@ -45,6 +50,9 @@ export function EvidencePanel({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [holdTargetId, setHoldTargetId] = useState<string | null>(null);
+  const [holdReasonInput, setHoldReasonInput] = useState("Incident review in progress");
   const [pendingRetry, setPendingRetry] = useState<{
     blob: Blob;
     mediaType: "audio" | "video";
@@ -78,13 +86,19 @@ export function EvidencePanel({
   }
 
   useEffect(() => {
+    onRecordingStateChange?.(recording);
+  }, [onRecordingStateChange, recording]);
+
+  useEffect(() => {
     return () => {
       if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.onstop = null;
         recorderRef.current.stop();
       }
       stopTracksAndTimer();
+      onRecordingStateChange?.(false);
     };
-  }, []);
+  }, [onRecordingStateChange]);
 
   async function uploadRecordedBlob(params: {
     blob: Blob;
@@ -100,7 +114,7 @@ export function EvidencePanel({
 
     try {
       if (params.blob.size > MAX_EVIDENCE_BYTES) {
-        onErrorMessage("Recording exceeds the 50 MiB storage limit per clip.");
+        onErrorMessage(`Recording exceeds the ${formatFileSize(MAX_EVIDENCE_BYTES)} storage limit per clip.`);
         return;
       }
 
@@ -257,7 +271,7 @@ export function EvidencePanel({
     onErrorMessage("");
     const { data, error } = await supabase.storage
       .from("emergency-evidence")
-      .createSignedUrl(file.storage_path, 60);
+      .createSignedUrl(file.storage_path, SIGNED_EVIDENCE_TTL_SECONDS);
 
     if (error || !data?.signedUrl) {
       if (isAuthSessionError(error)) onAuthExpired();
@@ -287,16 +301,21 @@ export function EvidencePanel({
     setBusyId(null);
   }
 
-  async function toggleRetentionHold(file: EvidenceFile) {
-    let reason: string | null = null;
-    if (!file.retention_hold) {
-      const prompted = window.prompt("Enter a short reason for placing a retention hold (prevents automated expiry purge):", "Incident review in progress");
-      if (prompted === null) return;
-      reason = prompted.trim();
-      if (!reason) {
-        onErrorMessage("A non-empty reason is required when placing a retention hold.");
-        return;
-      }
+  function requestRetentionHold(file: EvidenceFile) {
+    if (file.retention_hold) {
+      void updateRetentionHold(file, false, null);
+      return;
+    }
+    setConfirmDeleteId(null);
+    setHoldTargetId(file.id);
+    setHoldReasonInput("Incident review in progress");
+  }
+
+  async function updateRetentionHold(file: EvidenceFile, enableHold: boolean, rawReason: string | null) {
+    const cleanReason = enableHold ? (rawReason ?? "").trim() : null;
+    if (enableHold && !cleanReason) {
+      onErrorMessage("A non-empty reason is required when placing a retention hold.");
+      return;
     }
 
     setBusyId(file.id);
@@ -304,8 +323,8 @@ export function EvidencePanel({
     const { error } = await supabase
       .from("evidence_files")
       .update({
-        retention_hold: !file.retention_hold,
-        retention_hold_reason: !file.retention_hold ? reason : null,
+        retention_hold: enableHold,
+        retention_hold_reason: cleanReason,
       })
       .eq("id", file.id)
       .eq("owner_id", userId);
@@ -314,8 +333,9 @@ export function EvidencePanel({
       if (isAuthSessionError(error)) onAuthExpired();
       else onErrorMessage(error.message);
     } else {
+      setHoldTargetId(null);
       onStatusMessage(
-        !file.retention_hold
+        enableHold
           ? "Retention hold placed. Automated purge will skip this file."
           : "Retention hold cleared. Standard retention schedule applies.",
       );
@@ -325,9 +345,6 @@ export function EvidencePanel({
   }
 
   async function deleteEvidence(file: EvidenceFile) {
-    if (!window.confirm("Permanently delete this evidence recording and its storage object?")) {
-      return;
-    }
     setBusyId(file.id);
     onErrorMessage("");
     onStatusMessage("");
@@ -337,7 +354,8 @@ export function EvidencePanel({
       .remove([file.storage_path]);
 
     if (storageError) {
-      onErrorMessage(`Could not remove storage file: ${storageError.message}`);
+      if (isAuthSessionError(storageError)) onAuthExpired();
+      else onErrorMessage(`Could not remove storage file: ${storageError.message}`);
       setBusyId(null);
       return;
     }
@@ -349,8 +367,10 @@ export function EvidencePanel({
       .eq("owner_id", userId);
 
     if (rowError) {
-      onErrorMessage(`Storage file removed, but metadata delete failed: ${rowError.message}`);
+      if (isAuthSessionError(rowError)) onAuthExpired();
+      else onErrorMessage(`Storage file removed, but metadata delete failed: ${rowError.message}`);
     } else {
+      setConfirmDeleteId(null);
       onStatusMessage("Evidence file permanently deleted.");
       await onRefresh();
     }
@@ -427,9 +447,11 @@ export function EvidencePanel({
                 value={retentionDays}
                 onChange={(e) => setRetentionDays(Number(e.target.value) as EvidenceRetentionDays)}
               >
-                <option value={7}>7 days</option>
-                <option value={30}>30 days</option>
-                <option value={90}>90 days</option>
+                {EVIDENCE_RETENTION_DAYS.map((days) => (
+                  <option key={days} value={days}>
+                    {days} days
+                  </option>
+                ))}
               </select>
             </div>
           </div>
@@ -542,9 +564,11 @@ export function EvidencePanel({
                   value={file.retention_days}
                   onChange={(e) => void updateRetention(file, Number(e.target.value) as EvidenceRetentionDays)}
                 >
-                  <option value={7}>7d</option>
-                  <option value={30}>30d</option>
-                  <option value={90}>90d</option>
+                  {EVIDENCE_RETENTION_DAYS.map((days) => (
+                    <option key={days} value={days}>
+                      {days}d
+                    </option>
+                  ))}
                 </select>
                 <button
                   type="button"
@@ -552,13 +576,13 @@ export function EvidencePanel({
                   disabled={busyId === file.id}
                   onClick={() => void openSignedEvidence(file)}
                 >
-                  View (60s URL)
+                  View ({SIGNED_EVIDENCE_TTL_SECONDS}s URL)
                 </button>
                 <button
                   type="button"
                   className="button secondary sm"
                   disabled={busyId === file.id}
-                  onClick={() => void toggleRetentionHold(file)}
+                  onClick={() => requestRetentionHold(file)}
                 >
                   {file.retention_hold ? "Release hold" : "Hold"}
                 </button>
@@ -566,11 +590,72 @@ export function EvidencePanel({
                   type="button"
                   className="button danger sm"
                   disabled={busyId === file.id}
-                  onClick={() => void deleteEvidence(file)}
+                  onClick={() => {
+                    setHoldTargetId(null);
+                    setConfirmDeleteId(confirmDeleteId === file.id ? null : file.id);
+                  }}
                 >
                   Delete
                 </button>
               </div>
+              {holdTargetId === file.id && (
+                <div className="confirm-drawer stack-sm" style={{ flexBasis: "100%" }}>
+                  <label className="label" htmlFor={`hold-reason-${file.id}`}>
+                    Retention hold reason (pauses automatic purge)
+                  </label>
+                  <input
+                    id={`hold-reason-${file.id}`}
+                    className="field"
+                    value={holdReasonInput}
+                    maxLength={120}
+                    onChange={(e) => setHoldReasonInput(e.target.value)}
+                    placeholder="Incident review in progress"
+                  />
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="button sm"
+                      disabled={busyId === file.id || !holdReasonInput.trim()}
+                      onClick={() => void updateRetentionHold(file, true, holdReasonInput)}
+                    >
+                      {busyId === file.id ? "Saving..." : "Confirm hold"}
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary sm"
+                      disabled={busyId === file.id}
+                      onClick={() => setHoldTargetId(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+              {confirmDeleteId === file.id && (
+                <div className="confirm-drawer stack-sm" style={{ flexBasis: "100%" }}>
+                  <p className="error" style={{ margin: 0, fontSize: 12 }}>
+                    Permanently delete this evidence recording and its encrypted storage file? This cannot be undone.
+                  </p>
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="button danger sm"
+                      disabled={busyId === file.id}
+                      onClick={() => void deleteEvidence(file)}
+                    >
+                      {busyId === file.id ? "Deleting..." : "Confirm delete"}
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary sm"
+                      disabled={busyId === file.id}
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ))
         )}

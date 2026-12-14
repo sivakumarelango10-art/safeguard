@@ -2,7 +2,14 @@
 
 import { useState } from "react";
 import type { FormEvent } from "react";
+import Link from "next/link";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  APP_NAME,
+  EMAIL_ADDRESS_REGEX,
+  EMERGENCY_CALL_HREF,
+  EMERGENCY_CALL_LABEL,
+} from "../lib/config";
 import {
   buildMagicLinkRedirectUrl,
   parseStandaloneSignInInput,
@@ -32,7 +39,7 @@ export function AuthPanel({
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = email.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+    if (!EMAIL_ADDRESS_REGEX.test(trimmed)) {
       setError("Enter a valid email address.");
       return;
     }
@@ -52,11 +59,11 @@ export function AuthPanel({
       setError(authError.message);
     } else if (platform.isStandalone && platform.isIOS) {
       setMessage(
-        "Sign-in email sent. On iPhone Home Screen mode, tapping the email link opens Safari instead of this app — enter the 6-digit verification code from the email or paste a callback URL below to stay signed in here.",
+        "Sign-in email sent. In iPhone Home Screen mode, opening the email link launches Safari — enter the 6-digit code or paste a callback URL below to sign in inside this app.",
       );
       setShowManualForm(true);
     } else {
-      setMessage("Check your email for the secure sign-in link (or verification code).");
+      setMessage("Check your email for the secure sign-in link or verification code.");
     }
     setBusy(false);
   }
@@ -76,8 +83,8 @@ export function AuthPanel({
     try {
       if (parsed.kind === "otp") {
         const trimmed = email.trim().toLowerCase();
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
-          setError("Enter your email address in the field above first, then submit the verification code.");
+        if (!EMAIL_ADDRESS_REGEX.test(trimmed)) {
+          setError("Enter your email address above first, then submit the verification code.");
           setBusy(false);
           return;
         }
@@ -113,108 +120,118 @@ export function AuthPanel({
   }
 
   return (
-    <main className="shell" style={{ maxWidth: 540, paddingTop: 48 }}>
-      <div className="eyebrow">Personal safety network</div>
-      <h1 style={{ fontSize: 38, margin: "8px 0 8px" }}>SAFEGUARD</h1>
-      <p className="muted" style={{ marginTop: 0 }}>
-        Sign in with your email to manage trusted contacts, activate emergency SOS, record foreground evidence, and control guardian access.
-      </p>
-
-      {platform.isStandalone && platform.isIOS && (
-        <div className="notice" style={{ marginBottom: 14 }}>
-          <strong>iPhone Home Screen mode active</strong>
-          <div style={{ fontSize: 12, marginTop: 4 }}>
-            Apple isolates Home Screen app sessions from Safari. Use an email verification code (recommended) or paste a sign-in callback URL below so your session persists directly inside this Home Screen app. Foreground GPS works only while this app stays open and unlocked.
+    <main className="shell" style={{ maxWidth: 480, paddingTop: "max(32px, calc(env(safe-area-inset-top) + 18px))" }}>
+      <div className="tab-pane stack">
+        <div className="brand-lockup" style={{ marginBottom: 4 }}>
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" />
+              <circle cx="12" cy="11.5" r="2.2" fill="currentColor" />
+            </svg>
+          </span>
+          <div>
+            <div className="eyebrow">Personal safety network</div>
+            <h1 style={{ fontSize: 32, margin: "2px 0 0", letterSpacing: "-0.02em" }}>{APP_NAME}</h1>
           </div>
         </div>
-      )}
 
-      {!platform.isStandalone && platform.isIOSSafari && (
-        <div className="subpanel" style={{ marginBottom: 14, fontSize: 12 }}>
-          <strong>Install on iPhone Home Screen:</strong> Tap <strong>Share</strong> in Safari and choose{" "}
-          <strong>Add to Home Screen</strong>. Because Home Screen apps keep separate storage from Safari, sign in again after launching from the Home Screen icon.
-        </div>
-      )}
+        <p className="muted" style={{ margin: 0, fontSize: 14 }}>
+          Sign in to activate emergency SOS, manage trusted contacts, capture foreground evidence, and control guardian access.
+        </p>
 
-      {!platform.isSecureContext && (
-        <div className="danger-box" style={{ marginBottom: 14, fontSize: 12 }}>
-          This page is not running over HTTPS. iPhone Safari and Home Screen PWAs require HTTPS for location permissions and audio/video recording.
-        </div>
-      )}
+        {platform.isStandalone && platform.isIOS && (
+          <div className="notice" style={{ fontSize: 12 }}>
+            <strong>iPhone Home Screen mode:</strong> Use the email verification code below (or paste a callback URL) to stay signed in inside this standalone app. Foreground GPS pauses if locked or switched away.
+          </div>
+        )}
 
-      {pendingInviteToken && (
-        <div className="notice" style={{ marginBottom: 16 }}>
-          You opened a guardian invitation link. Sign in using the <strong>invited email address</strong> to review and accept or decline access.
-        </div>
-      )}
+        {!platform.isStandalone && platform.isIOSSafari && (
+          <div className="subpanel muted" style={{ fontSize: 12 }}>
+            <strong>Install on iPhone:</strong> Tap <strong>Share</strong> → <strong>Add to Home Screen</strong>. Home Screen apps keep separate storage from Safari, so sign in inside the installed icon after adding.
+          </div>
+        )}
 
-      <form className="panel stack" onSubmit={signIn} noValidate>
-        <div>
-          <label htmlFor="auth-email" className="label">
-            Email address
-          </label>
-          <input
-            id="auth-email"
-            className="field"
-            type="email"
-            autoComplete="email"
-            inputMode="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@example.com"
-          />
-        </div>
-        <button className="button full" disabled={busy}>
-          {busy ? "Sending sign-in link..." : "Send secure sign-in link"}
-        </button>
-        {message && <p className="success" role="status">{message}</p>}
-        {error && <p className="error" role="alert">{error}</p>}
-      </form>
+        {!platform.isSecureContext && (
+          <div className="danger-box" style={{ fontSize: 12 }}>
+            HTTPS is required on iPhone for location permissions and camera/microphone capture.
+          </div>
+        )}
 
-      <div className="panel stack-sm" style={{ marginTop: 14 }}>
-        <button
-          type="button"
-          className="button secondary sm"
-          onClick={() => setShowManualForm((prev) => !prev)}
-        >
-          {showManualForm
-            ? "Hide Home Screen code / callback sign-in"
-            : "Signing in from iPhone Home Screen? Enter code or callback link"}
-        </button>
-        {showManualForm && (
-          <form className="stack-sm" onSubmit={handleCompleteManualSignIn} style={{ marginTop: 6 }}>
-            <label htmlFor="standalone-auth-input" className="label" style={{ marginBottom: 0 }}>
-              6-digit email code or callback URL
+        {pendingInviteToken && (
+          <div className="notice">
+            Guardian invitation link opened. Sign in with the <strong>invited email address</strong> to accept or decline access.
+          </div>
+        )}
+
+        <form className="panel stack" onSubmit={signIn} noValidate>
+          <div>
+            <label htmlFor="auth-email" className="label">
+              Email address
             </label>
             <input
-              id="standalone-auth-input"
+              id="auth-email"
               className="field"
-              value={manualInput}
-              onChange={(e) => setManualInput(e.target.value)}
-              placeholder="123456 or https://...#access_token=..."
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
+              type="email"
+              autoComplete="email"
+              inputMode="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@example.com"
             />
-            <button type="submit" className="button secondary sm" disabled={busy}>
-              Complete sign-in here
-            </button>
-          </form>
-        )}
-      </div>
+          </div>
+          <button className="button full" disabled={busy}>
+            {busy ? "Sending sign-in link..." : "Send secure sign-in link"}
+          </button>
+          {message && <p className="success" role="status">{message}</p>}
+          {error && <p className="error" role="alert">{error}</p>}
+        </form>
 
-      <div className="stack-sm" style={{ marginTop: 20 }}>
+        <div className="panel stack-sm">
+          <button
+            type="button"
+            className="button secondary sm"
+            onClick={() => setShowManualForm((prev) => !prev)}
+          >
+            {showManualForm
+              ? "Hide verification code / callback sign-in"
+              : "iPhone Home Screen? Enter code or callback URL"}
+          </button>
+          {showManualForm && (
+            <form className="stack-sm confirm-drawer" onSubmit={handleCompleteManualSignIn} style={{ marginTop: 4 }}>
+              <label htmlFor="standalone-auth-input" className="label" style={{ marginBottom: 0 }}>
+                6-digit email code or callback URL
+              </label>
+              <input
+                id="standalone-auth-input"
+                className="field"
+                value={manualInput}
+                onChange={(e) => setManualInput(e.target.value)}
+                placeholder="123456 or https://...#access_token=..."
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+              <button type="submit" className="button secondary sm" disabled={busy}>
+                Complete sign-in
+              </button>
+            </form>
+          )}
+        </div>
+
         <a
-          href="tel:112"
-          className="button secondary full"
-          style={{ textDecoration: "none", textAlign: "center" }}
+          href={EMERGENCY_CALL_HREF}
+          className="button danger full"
+          style={{ textDecoration: "none" }}
         >
-          Call India&apos;s emergency number 112
+          {EMERGENCY_CALL_LABEL}
         </a>
-        <p className="muted" style={{ fontSize: 12, margin: 0 }}>
-          For immediate danger in India, call 112 directly. Browser and Home Screen PWAs cannot guarantee continuous background GPS tracking when locked or suspended.
-        </p>
+
+        <footer className="muted" style={{ fontSize: 12, textAlign: "center" }}>
+          Browser and Home Screen PWAs cannot track GPS reliably in the background.{" "}
+          <Link href="/privacy" style={{ color: "#e2e8f0" }}>Privacy</Link> ·{" "}
+          <Link href="/terms" style={{ color: "#e2e8f0" }}>Terms</Link>
+        </footer>
       </div>
     </main>
   );

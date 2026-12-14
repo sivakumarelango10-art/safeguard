@@ -37,9 +37,9 @@ export default function TermsDraftPage() {
         </section>
 
         <section className="stack-sm">
-          <h2 style={{ fontSize: 17, margin: "6px 0 0" }}>3. Safe Test Mode</h2>
+          <h2 style={{ fontSize: 17, margin: "6px 0 0" }}>3. Notification Consent &amp; Responsible Use</h2>
           <p className="muted" style={{ margin: 0 }}>
-            Use Safe Test Mode during evaluation and drills. Never send test emergency notifications to real contacts without their prior explicit agreement.
+            Never register a trusted contact or enable alert delivery for a phone number without that person&apos;s prior explicit consent. Automated WhatsApp notifications remain offline unless explicitly enabled and verified by the service operator.
           </p>
         </section>
       </article>

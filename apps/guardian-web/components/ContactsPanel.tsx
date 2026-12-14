@@ -3,7 +3,16 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { normalizePhoneInput, validateContactInput, type ContactFieldErrors } from "../lib/phone";
+import { CONTACT_SLOTS } from "../lib/config";
+import {
+  CONTACT_RELATIONSHIP_PRESETS,
+  RELATIONSHIP_OTHER_VALUE,
+  normalizePhoneInput,
+  resolveRelationshipSelection,
+  resolveSubmittedRelationship,
+  validateContactInput,
+  type ContactFieldErrors,
+} from "../lib/phone";
 import { isAuthSessionError } from "../lib/sos";
 import type { Contact } from "../lib/types";
 
@@ -15,6 +24,93 @@ interface ContactsPanelProps {
   onAuthExpired: () => void;
   onStatusMessage: (msg: string) => void;
   onErrorMessage: (err: string) => void;
+}
+
+interface RelationshipPickerProps {
+  idPrefix: string;
+  preset: string;
+  custom: string;
+  error?: string;
+  disabled?: boolean;
+  onChangePreset: (nextPreset: string) => void;
+  onChangeCustom: (nextCustom: string) => void;
+}
+
+function RelationshipPicker({
+  idPrefix,
+  preset,
+  custom,
+  error,
+  disabled,
+  onChangePreset,
+  onChangeCustom,
+}: RelationshipPickerProps) {
+  return (
+    <div className="stack-sm">
+      <label className="label" htmlFor={`${idPrefix}-select`} style={{ marginBottom: 0 }}>
+        Relationship (select or customize)
+      </label>
+
+      <div className="chip-group" role="radiogroup" aria-label="Quick relationship selection">
+        {CONTACT_RELATIONSHIP_PRESETS.map((option) => {
+          const selected = preset === option;
+          return (
+            <button
+              key={option}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={disabled}
+              className={`chip ${selected ? "selected" : ""}`}
+              onClick={() => onChangePreset(selected ? "" : option)}
+            >
+              {option}
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={preset === RELATIONSHIP_OTHER_VALUE}
+          disabled={disabled}
+          className={`chip ${preset === RELATIONSHIP_OTHER_VALUE ? "selected" : ""}`}
+          onClick={() => onChangePreset(preset === RELATIONSHIP_OTHER_VALUE ? "" : RELATIONSHIP_OTHER_VALUE)}
+        >
+          Other
+        </button>
+      </div>
+
+      <select
+        id={`${idPrefix}-select`}
+        className={`field ${error ? "invalid" : ""}`}
+        disabled={disabled}
+        value={preset}
+        onChange={(e) => onChangePreset(e.target.value)}
+      >
+        <option value="">None selected (optional)</option>
+        {CONTACT_RELATIONSHIP_PRESETS.map((option) => (
+          <option key={option} value={option}>
+            {option}
+          </option>
+        ))}
+        <option value={RELATIONSHIP_OTHER_VALUE}>Other (custom)</option>
+      </select>
+
+      {preset === RELATIONSHIP_OTHER_VALUE && (
+        <input
+          id={`${idPrefix}-custom`}
+          className={`field ${error ? "invalid" : ""}`}
+          disabled={disabled}
+          value={custom}
+          maxLength={60}
+          onChange={(e) => onChangeCustom(e.target.value)}
+          placeholder="Specify relationship (e.g. Cousin, Roommate)"
+        />
+      )}
+
+      {error && <div className="field-error">{error}</div>}
+    </div>
+  );
 }
 
 export function ContactsPanel({
@@ -31,7 +127,8 @@ export function ContactsPanel({
 
   const [contactName, setContactName] = useState("");
   const [phone, setPhone] = useState("");
-  const [relationship, setRelationship] = useState("");
+  const [relPreset, setRelPreset] = useState("");
+  const [relCustom, setRelCustom] = useState("");
   const [whatsappOptIn, setWhatsappOptIn] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<ContactFieldErrors>({});
   const [inactiveMatch, setInactiveMatch] = useState<Contact | null>(null);
@@ -40,17 +137,21 @@ export function ContactsPanel({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editPhone, setEditPhone] = useState("");
-  const [editRelationship, setEditRelationship] = useState("");
+  const [editRelPreset, setEditRelPreset] = useState("");
+  const [editRelCustom, setEditRelCustom] = useState("");
   const [editOptIn, setEditOptIn] = useState(false);
   const [editErrors, setEditErrors] = useState<ContactFieldErrors>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const normalizedAddPreview = normalizePhoneInput(phone);
 
   function startEdit(contact: Contact) {
+    const resolved = resolveRelationshipSelection(contact.relationship);
     setEditingId(contact.id);
     setEditName(contact.contact_name);
     setEditPhone(contact.phone_number);
-    setEditRelationship(contact.relationship ?? "");
+    setEditRelPreset(resolved.preset);
+    setEditRelCustom(resolved.custom);
     setEditOptIn(contact.whatsapp_opt_in);
     setEditErrors({});
     onErrorMessage("");
@@ -67,7 +168,11 @@ export function ContactsPanel({
     onStatusMessage("");
     setInactiveMatch(null);
 
-    const validated = validateContactInput({ contactName, phone, relationship });
+    const validated = validateContactInput({
+      contactName,
+      phone,
+      relationship: resolveSubmittedRelationship(relPreset, relCustom),
+    });
     if (!validated.ok) {
       setFieldErrors(validated.errors);
       return;
@@ -75,9 +180,9 @@ export function ContactsPanel({
     setFieldErrors({});
 
     const usedSlots = new Set(activeContacts.map((c) => c.slot));
-    const slot = [1, 2, 3, 4].find((candidate) => !usedSlots.has(candidate));
+    const slot = CONTACT_SLOTS.find((candidate) => !usedSlots.has(candidate));
     if (!slot) {
-      onErrorMessage("You already have four active trusted contacts. Deactivate one before adding another.");
+      onErrorMessage(`You already have ${CONTACT_SLOTS.length} active trusted contacts. Deactivate one before adding another.`);
       return;
     }
 
@@ -88,7 +193,7 @@ export function ContactsPanel({
       } else {
         setInactiveMatch(existingSamePhone);
         setFieldErrors({
-          phone: "This phone number exists in your deactivated contacts. Reactivate it below instead of creating a duplicate.",
+          phone: "This phone number exists in deactivated contacts. Reactivate it below instead of duplicating.",
         });
       }
       return;
@@ -116,10 +221,11 @@ export function ContactsPanel({
     } else {
       setContactName("");
       setPhone("");
-      setRelationship("");
+      setRelPreset("");
+      setRelCustom("");
       setWhatsappOptIn(false);
       setFieldErrors({});
-      onStatusMessage(`Trusted contact added to slot ${slot}.`);
+      onStatusMessage(`Trusted contact saved to slot ${slot}.`);
       await onRefresh();
     }
     setBusy(false);
@@ -133,7 +239,7 @@ export function ContactsPanel({
     const validated = validateContactInput({
       contactName: editName,
       phone: editPhone,
-      relationship: editRelationship,
+      relationship: resolveSubmittedRelationship(editRelPreset, editRelCustom),
     });
     if (!validated.ok) {
       setEditErrors(validated.errors);
@@ -188,7 +294,7 @@ export function ContactsPanel({
       else onErrorMessage(error.message);
     } else {
       if (editingId === contact.id) setEditingId(null);
-      onStatusMessage(`${contact.contact_name} deactivated. Slot ${contact.slot} is now free.`);
+      onStatusMessage(`${contact.contact_name} deactivated. Slot ${contact.slot} is now open.`);
       await onRefresh();
     }
     setBusy(false);
@@ -196,9 +302,9 @@ export function ContactsPanel({
 
   async function reactivateContact(contact: Contact) {
     const usedSlots = new Set(activeContacts.map((c) => c.slot));
-    const slot = [1, 2, 3, 4].find((candidate) => !usedSlots.has(candidate));
+    const slot = CONTACT_SLOTS.find((candidate) => !usedSlots.has(candidate));
     if (!slot) {
-      onErrorMessage("All 4 active contact slots are occupied. Deactivate a contact first.");
+      onErrorMessage(`All ${CONTACT_SLOTS.length} active slots are occupied. Deactivate a contact first.`);
       return;
     }
 
@@ -224,10 +330,6 @@ export function ContactsPanel({
   }
 
   async function deleteContactPermanently(contact: Contact) {
-    if (!window.confirm(`Permanently delete ${contact.contact_name} (${contact.phone_number})?`)) {
-      return;
-    }
-
     setBusy(true);
     onErrorMessage("");
     onStatusMessage("");
@@ -242,7 +344,8 @@ export function ContactsPanel({
       if (isAuthSessionError(error)) onAuthExpired();
       else onErrorMessage(error.message);
     } else {
-      onStatusMessage(`${contact.contact_name} deleted.`);
+      setConfirmDeleteId(null);
+      onStatusMessage(`${contact.contact_name} permanently deleted.`);
       await onRefresh();
     }
     setBusy(false);
@@ -252,28 +355,24 @@ export function ContactsPanel({
     <section className="panel stack" aria-labelledby="contacts-heading">
       <div className="row between">
         <div>
-          <div className="eyebrow">Trusted network</div>
-          <h2 id="contacts-heading" style={{ margin: "6px 0 0" }}>
+          <div className="eyebrow">Trusted circle</div>
+          <h2 id="contacts-heading" style={{ margin: "4px 0 0", fontSize: 20 }}>
             Trusted contacts
           </h2>
         </div>
-        <span className="pill">{activeContacts.length}/4 active</span>
+        <span className="pill">{activeContacts.length}/{CONTACT_SLOTS.length} active</span>
       </div>
-
-      <p className="muted" style={{ fontSize: 13, margin: 0 }}>
-        Listing someone here only enables SOS WhatsApp alerts when opted in. It never grants Guardian dashboard access.
-      </p>
 
       {activeContacts.length === 0 && (
         <div className="subpanel muted" style={{ fontSize: 13 }}>
-          No active trusted contacts yet. Add up to four contacts with their permission before sending live alerts.
+          No active contacts yet. Add up to four contacts below (WhatsApp alerts require explicit consent).
         </div>
       )}
 
       {activeContacts.map((contact) => (
         <div className="contact" key={contact.id}>
           {editingId === contact.id ? (
-            <form className="stack" style={{ width: "100%" }} onSubmit={(e) => handleSaveEdit(e, contact)} noValidate>
+            <form className="stack confirm-drawer" style={{ width: "100%" }} onSubmit={(e) => handleSaveEdit(e, contact)} noValidate>
               <div>
                 <label className="label" htmlFor={`edit-name-${contact.id}`}>
                   Contact name
@@ -294,26 +393,24 @@ export function ContactsPanel({
                 <input
                   id={`edit-phone-${contact.id}`}
                   className={`field ${editErrors.phone ? "invalid" : ""}`}
+                  inputMode="tel"
                   value={editPhone}
                   onChange={(e) => setEditPhone(e.target.value)}
                 />
                 {editErrors.phone && <div className="field-error">{editErrors.phone}</div>}
               </div>
 
-              <div>
-                <label className="label" htmlFor={`edit-rel-${contact.id}`}>
-                  Relationship (optional)
-                </label>
-                <input
-                  id={`edit-rel-${contact.id}`}
-                  className={`field ${editErrors.relationship ? "invalid" : ""}`}
-                  value={editRelationship}
-                  onChange={(e) => setEditRelationship(e.target.value)}
-                />
-                {editErrors.relationship && <div className="field-error">{editErrors.relationship}</div>}
-              </div>
+              <RelationshipPicker
+                idPrefix={`edit-rel-${contact.id}`}
+                preset={editRelPreset}
+                custom={editRelCustom}
+                error={editErrors.relationship}
+                disabled={busy}
+                onChangePreset={setEditRelPreset}
+                onChangeCustom={setEditRelCustom}
+              />
 
-              <label className="row" style={{ alignItems: "flex-start", fontSize: 12, color: "#c4c8d0" }}>
+              <label className="row" style={{ alignItems: "flex-start", fontSize: 12, color: "#cbd5e1" }}>
                 <input
                   type="checkbox"
                   checked={editOptIn}
@@ -334,20 +431,24 @@ export function ContactsPanel({
           ) : (
             <>
               <div style={{ minWidth: 0, flex: "1 1 200px" }}>
-                <div className="row" style={{ gap: 8 }}>
+                <div className="row" style={{ gap: 7 }}>
                   <strong>{contact.contact_name}</strong>
+                  {contact.relationship && (
+                    <span className="pill" style={{ padding: "2px 8px", fontSize: 11 }}>
+                      {contact.relationship}
+                    </span>
+                  )}
                   <span className="pill" style={{ padding: "2px 8px", fontSize: 11 }}>
                     Slot {contact.slot}
                   </span>
                 </div>
                 <div className="mono muted" style={{ marginTop: 4 }}>
                   {contact.phone_number}
-                  {contact.relationship ? ` · ${contact.relationship}` : ""}
                 </div>
-                <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+                <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
                   {contact.whatsapp_opt_in
                     ? `WhatsApp consent recorded${contact.whatsapp_opt_in_at ? ` (${new Date(contact.whatsapp_opt_in_at).toLocaleDateString()})` : ""}`
-                    : "WhatsApp alerts disabled (no consent recorded)"}
+                    : "WhatsApp consent not enabled"}
                 </div>
               </div>
               <div className="row">
@@ -368,7 +469,7 @@ export function ContactsPanel({
         </div>
       ))}
 
-      {activeContacts.length < 4 && (
+      {activeContacts.length < CONTACT_SLOTS.length && (
         <form className="stack subpanel" onSubmit={handleAddContact} noValidate>
           <strong style={{ fontSize: 14 }}>Add trusted contact</strong>
           <div>
@@ -381,14 +482,14 @@ export function ContactsPanel({
               required
               value={contactName}
               onChange={(e) => setContactName(e.target.value)}
-              placeholder="Trusted family member or friend"
+              placeholder="Name"
             />
             {fieldErrors.contactName && <div className="field-error">{fieldErrors.contactName}</div>}
           </div>
 
           <div>
             <label className="label" htmlFor="add-contact-phone">
-              Phone number (international E.164, e.g. +919876543210)
+              Phone number (E.164, e.g. +919876543210)
             </label>
             <input
               id="add-contact-phone"
@@ -401,7 +502,7 @@ export function ContactsPanel({
             />
             {normalizedAddPreview && normalizedAddPreview !== phone.trim() && (
               <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-                Will save normalized as <span className="mono">{normalizedAddPreview}</span>
+                Saves as <span className="mono">{normalizedAddPreview}</span>
               </div>
             )}
             {fieldErrors.phone && <div className="field-error">{fieldErrors.phone}</div>}
@@ -419,27 +520,23 @@ export function ContactsPanel({
             )}
           </div>
 
-          <div>
-            <label className="label" htmlFor="add-contact-rel">
-              Relationship (optional)
-            </label>
-            <input
-              id="add-contact-rel"
-              className={`field ${fieldErrors.relationship ? "invalid" : ""}`}
-              value={relationship}
-              onChange={(e) => setRelationship(e.target.value)}
-              placeholder="Parent / Spouse / Sibling / Colleague"
-            />
-            {fieldErrors.relationship && <div className="field-error">{fieldErrors.relationship}</div>}
-          </div>
+          <RelationshipPicker
+            idPrefix="add-contact-rel"
+            preset={relPreset}
+            custom={relCustom}
+            error={fieldErrors.relationship}
+            disabled={busy}
+            onChangePreset={setRelPreset}
+            onChangeCustom={setRelCustom}
+          />
 
-          <label className="row" style={{ alignItems: "flex-start", fontSize: 12, color: "#c4c8d0" }}>
+          <label className="row" style={{ alignItems: "flex-start", fontSize: 12, color: "#cbd5e1" }}>
             <input
               type="checkbox"
               checked={whatsappOptIn}
               onChange={(e) => setWhatsappOptIn(e.target.checked)}
             />
-            <span>This person has explicitly agreed to receive WhatsApp emergency alerts at this number.</span>
+            <span>Explicitly agreed to receive SOS WhatsApp alerts at this number.</span>
           </label>
 
           <button className="button full" type="submit" disabled={busy}>
@@ -458,26 +555,50 @@ export function ContactsPanel({
               <div className="contact" key={contact.id}>
                 <div>
                   <strong>{contact.contact_name}</strong>
+                  {contact.relationship && (
+                    <span className="muted" style={{ fontSize: 12 }}> · {contact.relationship}</span>
+                  )}
                   <div className="mono muted">{contact.phone_number}</div>
                 </div>
-                <div className="row">
-                  <button
-                    className="button secondary sm"
-                    type="button"
-                    disabled={busy || activeContacts.length >= 4}
-                    onClick={() => void reactivateContact(contact)}
-                  >
-                    Reactivate
-                  </button>
-                  <button
-                    className="button danger sm"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void deleteContactPermanently(contact)}
-                  >
-                    Delete
-                  </button>
-                </div>
+                {confirmDeleteId === contact.id ? (
+                  <div className="row confirm-drawer">
+                    <button
+                      className="button danger sm"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void deleteContactPermanently(contact)}
+                    >
+                      Confirm delete
+                    </button>
+                    <button
+                      className="button secondary sm"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <div className="row">
+                    <button
+                      className="button secondary sm"
+                      type="button"
+                      disabled={busy || activeContacts.length >= CONTACT_SLOTS.length}
+                      onClick={() => void reactivateContact(contact)}
+                    >
+                      Reactivate
+                    </button>
+                    <button
+                      className="button danger sm"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmDeleteId(contact.id)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

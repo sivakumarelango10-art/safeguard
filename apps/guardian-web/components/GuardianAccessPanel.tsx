@@ -4,6 +4,11 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  GUARDIAN_INVITE_EXPIRY_OPTIONS,
+  SIGNED_EVIDENCE_TTL_SECONDS,
+  buildMapCoordinatesUrl,
+} from "../lib/config";
+import {
   buildGuardianInviteLink,
   formatScopeBadges,
   validateGuardianInviteInput,
@@ -65,6 +70,7 @@ export function GuardianAccessPanel({
 
   // Incoming token input & clock for expiry display
   const [manualToken, setManualToken] = useState(initialInviteToken ?? "");
+  const [confirmRevokeGrantId, setConfirmRevokeGrantId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -186,7 +192,6 @@ export function GuardianAccessPanel({
   }
 
   async function handleRevokeGrant(grantId: string, label: string) {
-    if (!window.confirm(`Immediately revoke guardian access for ${label}?`)) return;
     setBusy(true);
     onErrorMessage("");
     const { error } = await supabase.rpc("revoke_guardian_grant", { p_grant_id: grantId });
@@ -194,6 +199,7 @@ export function GuardianAccessPanel({
       if (isAuthSessionError(error)) onAuthExpired();
       else onErrorMessage(error.message);
     } else {
+      setConfirmRevokeGrantId(null);
       onStatusMessage(`Access revoked for ${label}.`);
       await onRefresh();
     }
@@ -250,7 +256,7 @@ export function GuardianAccessPanel({
     }
     const { data, error } = await supabase.storage
       .from("emergency-evidence")
-      .createSignedUrl(storagePath, 60);
+      .createSignedUrl(storagePath, SIGNED_EVIDENCE_TTL_SECONDS);
     if (error || !data?.signedUrl) {
       onErrorMessage(error?.message ?? "Could not generate signed URL.");
     } else {
@@ -353,9 +359,9 @@ export function GuardianAccessPanel({
                   value={expiresHours}
                   onChange={(e) => setExpiresHours(Number(e.target.value))}
                 >
-                  <option value={24}>24 hours</option>
-                  <option value={168}>7 days</option>
-                  <option value={720}>30 days</option>
+                  {GUARDIAN_INVITE_EXPIRY_OPTIONS.map((opt) => (
+                    <option key={opt.hours} value={opt.hours}>{opt.label}</option>
+                  ))}
                 </select>
               </div>
               <button className="button" type="submit" disabled={busy}>
@@ -453,14 +459,35 @@ export function GuardianAccessPanel({
                       </label>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="button danger sm"
-                    disabled={busy}
-                    onClick={() => void handleRevokeGrant(grant.id, grant.guardian_label)}
-                  >
-                    Revoke access
-                  </button>
+                  {confirmRevokeGrantId === grant.id ? (
+                    <div className="row confirm-drawer">
+                      <button
+                        type="button"
+                        className="button danger sm"
+                        disabled={busy}
+                        onClick={() => void handleRevokeGrant(grant.id, grant.guardian_label)}
+                      >
+                        Confirm revoke
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary sm"
+                        disabled={busy}
+                        onClick={() => setConfirmRevokeGrantId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button danger sm"
+                      disabled={busy}
+                      onClick={() => setConfirmRevokeGrantId(grant.id)}
+                    >
+                      Revoke access
+                    </button>
+                  )}
                 </div>
               ))
             )}
@@ -630,14 +657,35 @@ export function GuardianAccessPanel({
                         }).join(", ")}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="button secondary sm"
-                      disabled={busy}
-                      onClick={() => void handleRevokeGrant(grant.grant_id, grant.owner_name)}
-                    >
-                      Leave / Revoke
-                    </button>
+                    {confirmRevokeGrantId === grant.grant_id ? (
+                      <div className="row confirm-drawer">
+                        <button
+                          type="button"
+                          className="button danger sm"
+                          disabled={busy}
+                          onClick={() => void handleRevokeGrant(grant.grant_id, grant.owner_name)}
+                        >
+                          Confirm revoke
+                        </button>
+                        <button
+                          type="button"
+                          className="button secondary sm"
+                          disabled={busy}
+                          onClick={() => setConfirmRevokeGrantId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="button secondary sm"
+                        disabled={busy}
+                        onClick={() => setConfirmRevokeGrantId(grant.grant_id)}
+                      >
+                        Leave / Revoke
+                      </button>
+                    )}
                   </div>
 
                   {!grant.can_view_sessions ? (
@@ -673,7 +721,7 @@ export function GuardianAccessPanel({
                                     <a
                                       target="_blank"
                                       rel="noreferrer"
-                                      href={`https://maps.google.com/?q=${session.last_latitude},${session.last_longitude}`}
+                                      href={buildMapCoordinatesUrl(session.last_latitude, session.last_longitude)}
                                     >
                                       Open coordinates ↗
                                     </a>
