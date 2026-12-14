@@ -17,6 +17,7 @@ import {
   parseEdgeWhatsAppReadiness,
   type WhatsAppReadinessState,
 } from "../lib/sos";
+import { extractAuthCallbackError, readBrowserPlatformInfo } from "../lib/pwa";
 import type {
   Contact,
   EmergencySession,
@@ -112,10 +113,12 @@ export default function GuardianPage() {
   const inviteToken = isClient
     ? new URLSearchParams(window.location.search).get("invite")
     : null;
+  const platform = readBrowserPlatformInfo();
 
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const [authCallbackError, setAuthCallbackError] = useState<string | null>(null);
   const [tab, setTab] = useState<DashboardTab | null>(null);
 
   const [profile, setProfile] = useState<ProfileData | null>(null);
@@ -256,15 +259,29 @@ export default function GuardianPage() {
         return;
       }
 
-      setSession(auth.session);
-      setUser(auth.session?.user ?? null);
-      setAuthChecked(true);
-
       if (!auth.session?.user) {
+        const callbackErr = extractAuthCallbackError(window.location.href);
+        if (callbackErr) {
+          setAuthCallbackError(callbackErr);
+          const cleanUrl = new URL(window.location.href);
+          cleanUrl.searchParams.delete("error");
+          cleanUrl.searchParams.delete("error_description");
+          cleanUrl.searchParams.delete("error_code");
+          if (cleanUrl.hash.includes("error")) cleanUrl.hash = "";
+          window.history.replaceState(window.history.state, "", cleanUrl.toString());
+        }
+        setSession(null);
+        setUser(null);
+        setAuthChecked(true);
         clearSignedInState();
         return;
       }
 
+      setSession(auth.session);
+      setUser(auth.session.user);
+      setAuthChecked(true);
+
+      setAuthCallbackError(null);
       const [results, readinessState] = await Promise.all([
         fetchDashboardSnapshot(supabase, auth.session.user.id),
         fetchEdgeWhatsAppReadiness(supabase),
@@ -282,13 +299,23 @@ export default function GuardianPage() {
       if (!nextSession) {
         clearSignedInState();
       } else {
+        setAuthCallbackError(null);
         window.setTimeout(() => void loadData(), 0);
       }
     });
 
+    // iOS standalone PWAs suspend background timers; re-check auth session cleanly when returning to foreground.
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void supabase.auth.getSession();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
     return () => {
       active = false;
       data.subscription.unsubscribe();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [applyDashboardResults, clearSignedInState, loadData, supabase]);
 
@@ -309,7 +336,14 @@ export default function GuardianPage() {
   }
 
   if (!session || !user) {
-    return <AuthPanel supabase={supabase} pendingInviteToken={inviteToken} />;
+    return (
+      <AuthPanel
+        supabase={supabase}
+        pendingInviteToken={inviteToken}
+        platform={platform}
+        initialAuthError={authCallbackError}
+      />
+    );
   }
 
   const activeSession = sessions.find((s) => s.status === "active") ?? null;
@@ -325,6 +359,9 @@ export default function GuardianPage() {
           </div>
         </div>
         <div className="row">
+          {platform.isStandalone && (
+            <span className="pill">Home Screen mode</span>
+          )}
           <span className="pill green">
             <span className="dot" />
             Authenticated
@@ -423,6 +460,7 @@ export default function GuardianPage() {
               contacts={contacts}
               notificationLogs={notificationLogs}
               whatsappReadiness={whatsappReadiness}
+              platform={platform}
               onRefresh={loadData}
               onAuthExpired={handleAuthExpired}
               onStatusMessage={setMessage}
@@ -543,8 +581,15 @@ export default function GuardianPage() {
         />
       )}
 
+      {!platform.isStandalone && platform.isIOSSafari && (
+        <div className="subpanel" style={{ fontSize: 12, marginTop: 18 }}>
+          <strong>Install on iPhone Home Screen:</strong> Tap <strong>Share</strong> in Safari and choose{" "}
+          <strong>Add to Home Screen</strong>. Sign in again inside the Home Screen app using your verification code or callback link (Apple isolates Safari storage from Home Screen PWAs).
+        </div>
+      )}
+
       <footer className="muted" style={{ fontSize: 12, marginTop: 26, lineHeight: 1.6 }}>
-        SAFEGUARD is a personal-safety aid, not a replacement for emergency services (dial 112 in India). Verify notification delivery independently, configure retention policies, and complete physical iPhone testing before relying on this system.{" "}
+        SAFEGUARD is a personal-safety aid, not a replacement for emergency services (dial 112 in India). Browser and Home Screen PWA geolocation runs strictly in the foreground while open and unlocked. Verify notification delivery independently, configure retention policies, and complete physical iPhone testing before relying on this system.{" "}
         <Link href="/privacy" style={{ color: "#d4d4d8" }}>Privacy Draft</Link> ·{" "}
         <Link href="/terms" style={{ color: "#d4d4d8" }}>Terms Draft</Link>
       </footer>

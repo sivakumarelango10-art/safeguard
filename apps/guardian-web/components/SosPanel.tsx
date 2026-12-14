@@ -14,6 +14,7 @@ import {
   type PendingLocationPoint,
   type WhatsAppReadinessState,
 } from "../lib/sos";
+import type { ClientPlatformInfo } from "../lib/pwa";
 import type { Contact, EmergencySession, NotificationLog, SessionLocationStatus } from "../lib/types";
 
 interface SosPanelProps {
@@ -23,6 +24,7 @@ interface SosPanelProps {
   contacts: Contact[];
   notificationLogs: NotificationLog[];
   whatsappReadiness: WhatsAppReadinessState;
+  platform: ClientPlatformInfo;
   onRefresh: () => Promise<void>;
   onAuthExpired: () => void;
   onStatusMessage: (msg: string) => void;
@@ -36,6 +38,7 @@ export function SosPanel({
   contacts,
   notificationLogs,
   whatsappReadiness,
+  platform,
   onRefresh,
   onAuthExpired,
   onStatusMessage,
@@ -43,9 +46,10 @@ export function SosPanel({
 }: SosPanelProps) {
   const [confirmingStart, setConfirmingStart] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [checkingGeo, setCheckingGeo] = useState(false);
   const [resolutionNote, setResolutionNote] = useState("");
   const [geoPermission, setGeoPermission] = useState<string>(() =>
-    typeof navigator !== "undefined" && !navigator.geolocation ? "unavailable" : "unknown",
+    typeof navigator !== "undefined" && !navigator.geolocation ? "unavailable" : "prompt",
   );
   const [trackingOverride, setTrackingOverride] = useState<{
     sessionId: string;
@@ -105,7 +109,7 @@ export function SosPanel({
           setGeoPermission(status.state);
           status.addEventListener("change", onPermChange);
         })
-        .catch(() => setGeoPermission("unavailable"));
+        .catch(() => setGeoPermission(navigator.geolocation ? "prompt" : "unavailable"));
     }
 
     return () => {
@@ -394,6 +398,52 @@ export function SosPanel({
     }
   }
 
+  async function testLocationPermission() {
+    if (checkingGeo || busy) return;
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setGeoPermission("unavailable");
+      onErrorMessage("Geolocation is not supported on this browser.");
+      return;
+    }
+
+    setCheckingGeo(true);
+    onErrorMessage("");
+    onStatusMessage("");
+
+    try {
+      const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, {
+          enableHighAccuracy: true,
+          timeout: 10000,
+          maximumAge: 0,
+        });
+      });
+      setGeoPermission("granted");
+      const acc = Number.isFinite(position.coords.accuracy)
+        ? `±${Math.round(position.coords.accuracy)}m`
+        : "accuracy unknown";
+      onStatusMessage(
+        `Foreground location permission granted (${acc}). No SOS session was started; updates stop if the screen locks or this app is backgrounded.`,
+      );
+    } catch (geoErr) {
+      const errObj = geoErr as GeolocationPositionError | undefined;
+      if (errObj?.code === 1) {
+        setGeoPermission("denied");
+        onErrorMessage(
+          platform.isIOS
+            ? "Location permission denied. In iPhone Settings -> Privacy & Security -> Location Services -> Safari Websites, set to While Using, or remove and re-add the Home Screen icon. SOS activation still works without GPS."
+            : "Location permission denied in browser settings. SOS activation still works without GPS.",
+        );
+      } else if (errObj?.code === 2) {
+        onErrorMessage("Location currently unavailable from device GPS. SOS activation remains available.");
+      } else {
+        onErrorMessage("Location request timed out. Move near an open sky or retry before starting SOS.");
+      }
+    } finally {
+      setCheckingGeo(false);
+    }
+  }
+
   async function closeSession(targetStatus: "resolved" | "cancelled") {
     if (!activeSession || busy) return;
     const promptText =
@@ -522,6 +572,9 @@ export function SosPanel({
                   ? `This starts an active emergency session, captures foreground GPS when permitted, and attempts WhatsApp dispatch to ${optedInCount} opted-in contact(s). Meta sender/template approval and delivery are not guaranteed — call 112 in immediate danger.`
                   : "This starts an active emergency session and captures foreground GPS when permitted. WhatsApp alerts are currently unavailable — trusted contacts will NOT be notified automatically; call 112 or contact them directly."}
               </p>
+              <p className="muted" style={{ fontSize: 12, margin: "0 0 10px" }}>
+                Foreground GPS limit: keep Safari or the Home Screen app open and your iPhone unlocked for ongoing coordinates.
+              </p>
               <div className="row">
                 <button
                   type="button"
@@ -542,9 +595,39 @@ export function SosPanel({
               </div>
             </div>
           ) : (
-            <p className="muted" style={{ fontSize: 13, maxWidth: 340, margin: 0 }}>
-              Two-step confirmation prevents accidental taps. Tap SOS to review and confirm.
-            </p>
+            <div className="stack-sm" style={{ alignItems: "center", width: "100%" }}>
+              <p className="muted" style={{ fontSize: 13, maxWidth: 340, margin: 0 }}>
+                Two-step confirmation prevents accidental taps. Tap SOS to review and confirm.
+              </p>
+              <div className="row" style={{ justifyContent: "center" }}>
+                <span className="pill">
+                  GPS permission: {geoPermission}
+                </span>
+                {geoPermission !== "granted" && geoPermission !== "unavailable" && (
+                  <button
+                    type="button"
+                    className="button secondary sm"
+                    disabled={busy || checkingGeo}
+                    onClick={() => void testLocationPermission()}
+                  >
+                    {checkingGeo ? "Requesting GPS..." : "Allow / test GPS permission"}
+                  </button>
+                )}
+              </div>
+              {geoPermission === "denied" && (
+                <p className="error" style={{ fontSize: 12, maxWidth: 380, margin: 0 }}>
+                  GPS permission is denied. SOS can still start without coordinates; enable Location Services in iPhone Settings to share GPS.
+                </p>
+              )}
+              {!platform.isSecureContext && (
+                <p className="error" style={{ fontSize: 12, maxWidth: 380, margin: 0 }}>
+                  HTTPS is required on iPhone for geolocation and recording permissions.
+                </p>
+              )}
+              <p className="muted" style={{ fontSize: 11, maxWidth: 380, margin: 0 }}>
+                Browser / Home Screen GPS runs in foreground only and pauses when locked or switched away.
+              </p>
+            </div>
           )}
         </div>
       ) : (
@@ -611,6 +694,10 @@ export function SosPanel({
                 <span className="pill amber">{queuedPoints.length} point(s) queued offline</span>
               )}
             </div>
+          </div>
+
+          <div className="notice" style={{ fontSize: 12 }}>
+            <strong>Foreground-only browser GPS:</strong> Keep Safari or this Home Screen app open with the screen unlocked to stream location updates. iOS suspends web geolocation updates when you lock the screen, switch apps, or close the app; reliable background tracking is not supported in browser/PWA mode.
           </div>
 
           <div className="row">

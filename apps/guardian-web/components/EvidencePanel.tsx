@@ -396,7 +396,7 @@ export function EvidencePanel({
 
       {!activeSession ? (
         <div className="subpanel muted" style={{ fontSize: 13 }}>
-          Start an active SOS or Safe Test session first to record new evidence. You can still view, adjust retention, or permanently delete existing files below.
+          Start an active emergency SOS session first to record new evidence. You can still view, adjust retention, or permanently delete existing files below.
         </div>
       ) : !browserSupportsCapture ? (
         <div className="subpanel error">
@@ -405,7 +405,7 @@ export function EvidencePanel({
       ) : (
         <div className="subpanel stack">
           <div className="row">
-            <div>
+            <div style={{ flex: "1 1 180px", minWidth: 0 }}>
               <label className="label" htmlFor="evidence-mode">Capture type</label>
               <select
                 id="evidence-mode"
@@ -418,7 +418,7 @@ export function EvidencePanel({
                 <option value="video">Video + Audio (camera &amp; mic)</option>
               </select>
             </div>
-            <div>
+            <div style={{ flex: "1 1 180px", minWidth: 0 }}>
               <label className="label" htmlFor="evidence-retention">Retention window</label>
               <select
                 id="evidence-retention"
