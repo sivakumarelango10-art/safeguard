@@ -173,7 +173,7 @@ final class AppState: ObservableObject {
         do {
             let created = try await supabase.createEmergencySession(
                 ownerId: uid,
-                isTestMode: isTestMode,
+                isTestMode: false,
                 locationStatus: locStatus,
                 latitude: loc?.coordinate.latitude,
                 longitude: loc?.coordinate.longitude,
@@ -193,10 +193,16 @@ final class AppState: ObservableObject {
                 }
             }
 
-            let dispatch = try await supabase.dispatchNotifications(sessionId: created.id, isTestMode: isTestMode)
-            statusMessage = dispatch.simulated == true
-                ? "Safe test SOS active. Simulated alerts logged without messaging contacts."
-                : "SOS active. Meta API accepted \(dispatch.acceptedByProvider ?? 0)/\(dispatch.requested ?? 0) requests (acceptance is not delivery confirmation)."
+            do {
+                let dispatch = try await supabase.dispatchNotifications(sessionId: created.id, isTestMode: false)
+                statusMessage = dispatch.simulated == true
+                    ? "Simulated alert logged without messaging contacts."
+                    : "Emergency session active. Meta API accepted \(dispatch.acceptedByProvider ?? 0)/\(dispatch.requested ?? 0) requests (acceptance is not delivery confirmation)."
+            } catch {
+                // SOS session and GPS tracking MUST remain active even when WhatsApp dispatch is unavailable/disabled.
+                statusMessage = "Emergency session active. WhatsApp alerts are currently unavailable — call \(AppConfig.emergencyNumber) or contact trusted people directly."
+                errorMessage = "WhatsApp alert skipped or unavailable: \(error.localizedDescription)"
+            }
             await refreshAll()
         } catch {
             errorMessage = error.localizedDescription

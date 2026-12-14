@@ -11,7 +11,7 @@ struct AuthView: View {
                 Section {
                     Text("SAFEGUARD")
                         .font(.largeTitle.bold())
-                    Text("Sign in with your email magic link to manage trusted contacts, run Safe Test Mode SOS checks, and configure guardian access.")
+                    Text("Sign in with your email magic link to manage trusted contacts, activate emergency SOS, record consent-based evidence, and configure guardian access.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -50,11 +50,11 @@ struct AuthView: View {
 
                 Section("Immediate Danger") {
                     Button(role: .destructive) {
-                        if let url = URL(string: "tel://112") { openURL(url) }
+                        if let url = AppConfig.emergencyCallURL { openURL(url) }
                     } label: {
-                        Label("Call India's emergency number 112", systemImage: "phone.fill")
+                        Label("Call emergency number \(AppConfig.emergencyNumber)", systemImage: "phone.fill")
                     }
-                    .accessibilityHint("Opens the iPhone dialer to call 112. Never dialed automatically.")
+                    .accessibilityHint("Opens the iPhone dialer to call \(AppConfig.emergencyNumber). Never dialed automatically.")
                     Text("SAFEGUARD is not an emergency-response service.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

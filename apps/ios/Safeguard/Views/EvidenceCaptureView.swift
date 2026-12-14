@@ -56,7 +56,7 @@ struct EvidenceCaptureView: View {
                     }
                 } else {
                     Section {
-                        Text("Start an SOS or Safe Test session to capture new evidence.")
+                        Text("Start an emergency SOS session to capture new evidence.")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -83,8 +83,12 @@ struct EvidenceCaptureView: View {
                             Button("Delete", role: .destructive) {
                                 Task {
                                     guard let svc = appState.serviceOrError(), let uid = appState.userId else { return }
-                                    try? await svc.deleteEvidence(file: file, ownerId: uid)
-                                    await appState.refreshAll()
+                                    do {
+                                        try await svc.deleteEvidence(file: file, ownerId: uid)
+                                        await appState.refreshAll()
+                                    } catch {
+                                        appState.errorMessage = error.localizedDescription
+                                    }
                                 }
                             }
                         }

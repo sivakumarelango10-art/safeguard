@@ -96,12 +96,22 @@ Deno.serve(async (req) => {
 
   let updated = 0;
   let deduped = 0;
+  let dbErrors = 0;
   for (const item of statuses) {
-    const { data: existing } = await admin
+    const { data: existing, error: fetchErr } = await admin
       .from("notification_logs")
       .select("id,status,delivered_at")
       .eq("provider_message_id", item.providerMessageId)
+      .limit(1)
       .maybeSingle();
+
+    if (fetchErr) {
+      dbErrors += 1;
+      logStructured("whatsapp-webhook", "error", correlationId, "status_lookup_failed", {
+        error: fetchErr.message,
+      });
+      continue;
+    }
 
     if (!existing || !shouldTransitionDeliveryStatus(existing.status, item.status)) {
       if (existing && existing.status === item.status) deduped += 1;
@@ -129,14 +139,32 @@ Deno.serve(async (req) => {
       .from("notification_logs")
       .update(patch)
       .eq("id", existing.id);
-    if (!error) updated += 1;
+    if (error) {
+      dbErrors += 1;
+      logStructured("whatsapp-webhook", "error", correlationId, "status_update_failed", {
+        error: error.message,
+      });
+    } else {
+      updated += 1;
+    }
   }
 
-  logStructured("whatsapp-webhook", "info", correlationId, "statuses_processed", {
+  logStructured("whatsapp-webhook", dbErrors > 0 ? "warn" : "info", correlationId, "statuses_processed", {
     processed: statuses.length,
     updated,
     deduped,
+    dbErrors,
   });
+
+  if (dbErrors > 0) {
+    return new Response(
+      JSON.stringify({ processed: statuses.length, updated, deduped, dbErrors, correlationId }),
+      {
+        status: 500,
+        headers: { "Content-Type": "application/json", "x-request-id": correlationId },
+      },
+    );
+  }
 
   return new Response(JSON.stringify({ processed: statuses.length, updated, deduped, correlationId }), {
     status: 200,

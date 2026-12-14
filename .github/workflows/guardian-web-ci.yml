@@ -2,7 +2,7 @@ name: Guardian web CI
 
 on:
   push:
-    branches: [main, "feature/**"]
+    branches: [main, "feat/**", "feature/**"]
     paths:
       - "apps/guardian-web/**"
       - ".github/workflows/guardian-web-ci.yml"

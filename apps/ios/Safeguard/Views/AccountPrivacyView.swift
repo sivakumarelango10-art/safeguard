@@ -6,7 +6,7 @@ struct AccountPrivacyView: View {
     @State private var deletePhrase = ""
     @State private var exportedJSON: String?
 
-    private let requiredPhrase = "DELETE MY SAFEGUARD ACCOUNT"
+    private let requiredPhrase = AppConfig.deleteConfirmationPhrase
 
     var body: some View {
         NavigationStack {
@@ -19,8 +19,13 @@ struct AccountPrivacyView: View {
                     Button("Save display name") {
                         Task {
                             guard let svc = appState.serviceOrError(), let uid = appState.userId else { return }
-                            try? await svc.updateProfileName(userId: uid, fullName: displayName)
-                            await appState.refreshAll()
+                            do {
+                                try await svc.updateProfileName(userId: uid, fullName: displayName)
+                                appState.statusMessage = "Display name updated."
+                                await appState.refreshAll()
+                            } catch {
+                                appState.errorMessage = error.localizedDescription
+                            }
                         }
                     }
                 }
@@ -29,9 +34,13 @@ struct AccountPrivacyView: View {
                     Button("Export my SAFEGUARD data (JSON)") {
                         Task {
                             guard let svc = appState.serviceOrError() else { return }
-                            if let data = try? await svc.exportMyDataJSON(),
-                               let str = String(data: data, encoding: .utf8) {
-                                exportedJSON = str
+                            do {
+                                let data = try await svc.exportMyDataJSON()
+                                if let str = String(data: data, encoding: .utf8) {
+                                    exportedJSON = str
+                                }
+                            } catch {
+                                appState.errorMessage = error.localizedDescription
                             }
                         }
                     }

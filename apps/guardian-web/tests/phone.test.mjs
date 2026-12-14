@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizePhoneInput, validateContactInput, validateE164Phone } from "../lib/phone.ts";
+import {
+  CONTACT_RELATIONSHIP_PRESETS,
+  RELATIONSHIP_OTHER_VALUE,
+  normalizePhoneInput,
+  resolveRelationshipSelection,
+  resolveSubmittedRelationship,
+  validateContactInput,
+  validateE164Phone,
+} from "../lib/phone.ts";
 
 test("normalizePhoneInput strips spaces, hyphens, parentheses, and dots", () => {
   assert.equal(normalizePhoneInput(" +91 (987) 654-3210 "), "+919876543210");
@@ -44,4 +52,25 @@ test("validateContactInput enforces required name, E.164 phone, and relationship
     assert.ok(invalid.errors.phone);
     assert.ok(invalid.errors.relationship);
   }
+});
+
+test("relationship preset helpers map presets case-insensitively and handle custom values", () => {
+  assert.ok(CONTACT_RELATIONSHIP_PRESETS.includes("Brother"));
+  assert.ok(CONTACT_RELATIONSHIP_PRESETS.includes("Sister"));
+  assert.ok(CONTACT_RELATIONSHIP_PRESETS.includes("Mother"));
+  assert.ok(CONTACT_RELATIONSHIP_PRESETS.includes("Friend"));
+
+  assert.deepEqual(resolveRelationshipSelection(null), { preset: "", custom: "" });
+  assert.deepEqual(resolveRelationshipSelection("  sister "), { preset: "Sister", custom: "" });
+  assert.deepEqual(resolveRelationshipSelection("Family Doctor"), {
+    preset: RELATIONSHIP_OTHER_VALUE,
+    custom: "Family Doctor",
+  });
+
+  assert.equal(resolveSubmittedRelationship("Mother", "Ignored"), "Mother");
+  assert.equal(
+    resolveSubmittedRelationship(RELATIONSHIP_OTHER_VALUE, "  Hostel Warden  "),
+    "Hostel Warden",
+  );
+  assert.equal(resolveSubmittedRelationship("", "Anything"), "");
 });

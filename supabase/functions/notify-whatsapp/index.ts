@@ -11,8 +11,17 @@ import {
   validateNotifyRequestBody,
 } from "./logic.ts";
 
-const RATE_LIMIT_WINDOW_SECONDS = 60;
+const RATE_LIMIT_WINDOW_SECONDS = Math.max(
+  15,
+  Number.parseInt(Deno.env.get("SAFEGUARD_DISPATCH_COOLDOWN_SECONDS") ?? "60", 10) || 60,
+);
+const HOURLY_DISPATCH_LIMIT = Math.max(
+  1,
+  Number.parseInt(Deno.env.get("SAFEGUARD_HOURLY_DISPATCH_LIMIT") ?? "10", 10) || 10,
+);
 const MAX_ATTEMPTS = 3;
+const MAP_URL_TEMPLATE =
+  Deno.env.get("MAP_URL_TEMPLATE")?.trim() || "https://maps.google.com/?q={lat},{lng}";
 
 function getProjectKey(legacyName: string, keyMapName: string, singleName: string): string | null {
   const legacy = Deno.env.get(legacyName);
@@ -192,13 +201,24 @@ Deno.serve(async (req) => {
       sent_at: null,
     }));
 
-    await admin.from("notification_logs").insert(rows);
-    await admin.from("emergency_session_events").insert({
+    const { error: simLogErr } = await admin.from("notification_logs").insert(rows);
+    if (simLogErr) {
+      logStructured("notify-whatsapp", "error", correlationId, "sim_log_insert_failed", {
+        error: simLogErr.message,
+      });
+      return json({ error: "Failed to record test notification logs" }, 500);
+    }
+    const { error: simEventErr } = await admin.from("emergency_session_events").insert({
       session_id: emergency.id,
       owner_id: authData.user.id,
       event_type: "test_dispatch",
       details: { contact_count: contacts.length, dry_run: parsed.dryRun },
     });
+    if (simEventErr) {
+      logStructured("notify-whatsapp", "warn", correlationId, "sim_event_insert_failed", {
+        error: simEventErr.message,
+      });
+    }
 
     return json({
       simulated: true,
@@ -242,9 +262,9 @@ Deno.serve(async (req) => {
     );
   }
 
-  if ((hourlyDispatches ?? 0) >= 10) {
+  if ((hourlyDispatches ?? 0) >= HOURLY_DISPATCH_LIMIT) {
     return json(
-      { error: "Hourly live alert dispatch limit reached. Call 112 or contact trusted people directly." },
+      { error: "Hourly live alert dispatch limit reached. Call emergency services or contact trusted people directly." },
       429,
       { "Retry-After": "300" },
     );
@@ -268,7 +288,9 @@ Deno.serve(async (req) => {
 
   const mapUrl =
     emergency.last_latitude !== null && emergency.last_longitude !== null
-      ? `https://maps.google.com/?q=${emergency.last_latitude},${emergency.last_longitude}`
+      ? MAP_URL_TEMPLATE
+          .replace("{lat}", String(emergency.last_latitude))
+          .replace("{lng}", String(emergency.last_longitude))
       : "Location not available yet";
   const endpoint = `https://graph.facebook.com/${graphVersion}/${phoneNumberId}/messages`;
 
@@ -328,7 +350,7 @@ Deno.serve(async (req) => {
         await sleep(attempt === 1 ? 250 : 750);
       }
 
-      await admin.from("notification_logs").insert({
+      const { error: logInsertErr } = await admin.from("notification_logs").insert({
         session_id: emergency.id,
         contact_id: contact.id,
         channel: "whatsapp",
@@ -342,6 +364,12 @@ Deno.serve(async (req) => {
         error_message: errorMessage,
         sent_at: status === "sent" ? new Date().toISOString() : null,
       });
+      if (logInsertErr) {
+        logStructured("notify-whatsapp", "error", correlationId, "live_log_insert_failed", {
+          sessionPrefix: emergency.id.slice(0, 8),
+          error: logInsertErr.message,
+        });
+      }
 
       return { contactId: contact.id, status, error: errorMessage };
     }),

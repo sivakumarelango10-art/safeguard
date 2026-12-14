@@ -90,14 +90,27 @@ Deno.serve(async (req) => {
     }
   }
 
-  const { data: sessionDirs } = await admin.storage.from("emergency-evidence").list(userId, { limit: 100 });
-  for (const entry of sessionDirs ?? []) {
-    if (!entry.name) continue;
-    const prefix = `${userId}/${entry.name}`;
-    const { data: nested } = await admin.storage.from("emergency-evidence").list(prefix, { limit: 100 });
-    for (const file of nested ?? []) {
-      if (file.name) storagePaths.add(`${prefix}/${file.name}`);
+  for (let dirPage = 0; dirPage < 20; dirPage++) {
+    const { data: sessionDirs } = await admin.storage
+      .from("emergency-evidence")
+      .list(userId, { limit: 100, offset: dirPage * 100 });
+    if (!sessionDirs?.length) break;
+
+    for (const entry of sessionDirs) {
+      if (!entry.name) continue;
+      const prefix = `${userId}/${entry.name}`;
+      for (let filePage = 0; filePage < 20; filePage++) {
+        const { data: nested } = await admin.storage
+          .from("emergency-evidence")
+          .list(prefix, { limit: 100, offset: filePage * 100 });
+        if (!nested?.length) break;
+        for (const file of nested) {
+          if (file.name) storagePaths.add(`${prefix}/${file.name}`);
+        }
+        if (nested.length < 100) break;
+      }
     }
+    if (sessionDirs.length < 100) break;
   }
 
   const pathsArray = Array.from(storagePaths);

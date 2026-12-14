@@ -34,15 +34,23 @@ struct GuardianAccessView: View {
                             HStack {
                                 Button("Accept") {
                                     Task {
-                                        try? await appState.serviceOrError()?.acceptGuardianInvitation(invitationId: inv.id, token: nil)
-                                        await appState.refreshAll()
+                                        do {
+                                            try await appState.serviceOrError()?.acceptGuardianInvitation(invitationId: inv.id, token: nil)
+                                            await appState.refreshAll()
+                                        } catch {
+                                            appState.errorMessage = error.localizedDescription
+                                        }
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 Button("Decline", role: .destructive) {
                                     Task {
-                                        try? await appState.serviceOrError()?.declineGuardianInvitation(invitationId: inv.id)
-                                        await appState.refreshAll()
+                                        do {
+                                            try await appState.serviceOrError()?.declineGuardianInvitation(invitationId: inv.id)
+                                            await appState.refreshAll()
+                                        } catch {
+                                            appState.errorMessage = error.localizedDescription
+                                        }
                                     }
                                 }
                             }
@@ -53,9 +61,13 @@ struct GuardianAccessView: View {
                         TextField("Paste invite token", text: $manualToken)
                         Button("Accept") {
                             Task {
-                                try? await appState.serviceOrError()?.acceptGuardianInvitation(invitationId: nil, token: manualToken)
-                                manualToken = ""
-                                await appState.refreshAll()
+                                do {
+                                    try await appState.serviceOrError()?.acceptGuardianInvitation(invitationId: nil, token: manualToken)
+                                    manualToken = ""
+                                    await appState.refreshAll()
+                                } catch {
+                                    appState.errorMessage = error.localizedDescription
+                                }
                             }
                         }
                         .disabled(manualToken.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -70,8 +82,12 @@ struct GuardianAccessView: View {
                                 Spacer()
                                 Button("Revoke", role: .destructive) {
                                     Task {
-                                        try? await appState.serviceOrError()?.revokeGuardianGrant(grantId: grant.grantId)
-                                        await appState.refreshAll()
+                                        do {
+                                            try await appState.serviceOrError()?.revokeGuardianGrant(grantId: grant.grantId)
+                                            await appState.refreshAll()
+                                        } catch {
+                                            appState.errorMessage = error.localizedDescription
+                                        }
                                     }
                                 }
                                 .font(.caption)
@@ -95,8 +111,12 @@ struct GuardianAccessView: View {
                             Spacer()
                             Button("Revoke", role: .destructive) {
                                 Task {
-                                    try? await appState.serviceOrError()?.revokeGuardianGrant(grantId: grant.id)
-                                    await appState.refreshAll()
+                                    do {
+                                        try await appState.serviceOrError()?.revokeGuardianGrant(grantId: grant.id)
+                                        await appState.refreshAll()
+                                    } catch {
+                                        appState.errorMessage = error.localizedDescription
+                                    }
                                 }
                             }
                             .font(.caption)

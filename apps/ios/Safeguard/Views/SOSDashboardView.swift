@@ -4,7 +4,6 @@ struct SOSDashboardView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.openURL) private var openURL
 
-    @State private var safeTestMode = true
     @State private var showConfirmSOS = false
     @State private var resolutionNote = ""
 
@@ -62,45 +61,40 @@ struct SOSDashboardView: View {
                             }
                         }
                     } else {
-                        Toggle("Safe Test Mode (no WhatsApp sent)", isOn: $safeTestMode)
-                            .accessibilityHint("When enabled, SOS activation records simulated alerts without messaging contacts.")
-
-                        Button(role: safeTestMode ? .none : .destructive) {
+                        Button(role: .destructive) {
                             showConfirmSOS = true
                         } label: {
                             HStack {
                                 Spacer()
-                                Text(safeTestMode ? "START SAFE TEST SOS" : "ACTIVATE LIVE SOS")
+                                Text("ACTIVATE EMERGENCY SOS")
                                     .font(.headline.bold())
                                     .padding(.vertical, 12)
                                 Spacer()
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(safeTestMode ? .orange : .red)
+                        .tint(.red)
                         .disabled(appState.isBusy)
                         .confirmationDialog(
-                            safeTestMode ? "Confirm Safe Test SOS?" : "Confirm LIVE Emergency SOS?",
+                            "Confirm Emergency SOS Activation?",
                             isPresented: $showConfirmSOS,
                             titleVisibility: .visible
                         ) {
-                            Button(safeTestMode ? "Start Safe Test" : "Start Live SOS", role: safeTestMode ? .none : .destructive) {
-                                Task { await appState.activateSOS(isTestMode: safeTestMode) }
+                            Button("Confirm Emergency SOS", role: .destructive) {
+                                Task { await appState.activateSOS(isTestMode: false) }
                             }
                             Button("Cancel", role: .cancel) {}
                         } message: {
-                            Text(safeTestMode
-                                ? "Creates a test session and simulated notification records without calling Meta."
-                                : "Creates a live session, starts best-effort GPS updates, and notifies WhatsApp opted-in contacts if configured.")
+                            Text("Creates an active emergency session, starts best-effort GPS updates, and attempts WhatsApp alerts when enabled on the server.")
                         }
                     }
                 }
 
                 Section("Emergency Services Fallback") {
                     Button(role: .destructive) {
-                        if let url = URL(string: "tel://112") { openURL(url) }
+                        if let url = AppConfig.emergencyCallURL { openURL(url) }
                     } label: {
-                        Label("Call India 112 Now", systemImage: "phone.fill")
+                        Label("Call \(AppConfig.emergencyNumber) Now", systemImage: "phone.fill")
                     }
                     Text("iOS background location is best-effort only and stops if the app is force-quit or the battery dies.")
                         .font(.caption)

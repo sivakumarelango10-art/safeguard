@@ -1,5 +1,42 @@
 export const E164_PHONE_REGEX = /^\+[1-9][0-9]{7,14}$/;
 
+export const CONTACT_RELATIONSHIP_PRESETS = [
+  "Brother",
+  "Sister",
+  "Mother",
+  "Father",
+  "Spouse / Partner",
+  "Friend",
+  "Colleague",
+  "Neighbour",
+] as const;
+
+export const RELATIONSHIP_OTHER_VALUE = "__other__";
+
+export function resolveRelationshipSelection(existing?: string | null): {
+  preset: string;
+  custom: string;
+} {
+  const trimmed = (existing ?? "").trim();
+  if (!trimmed) {
+    return { preset: "", custom: "" };
+  }
+  const matchedPreset = CONTACT_RELATIONSHIP_PRESETS.find(
+    (option) => option.toLowerCase() === trimmed.toLowerCase(),
+  );
+  if (matchedPreset) {
+    return { preset: matchedPreset, custom: "" };
+  }
+  return { preset: RELATIONSHIP_OTHER_VALUE, custom: trimmed };
+}
+
+export function resolveSubmittedRelationship(preset: string, custom: string): string {
+  if (preset === RELATIONSHIP_OTHER_VALUE) {
+    return custom.trim();
+  }
+  return preset.trim();
+}
+
 export interface ContactFormInput {
   contactName: string;
   phone: string;
