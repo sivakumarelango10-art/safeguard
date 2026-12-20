@@ -8,9 +8,6 @@ on:
       - ".github/workflows/guardian-web-ci.yml"
   pull_request:
     branches: [main]
-    paths:
-      - "apps/guardian-web/**"
-      - ".github/workflows/guardian-web-ci.yml"
 
 jobs:
   build:
